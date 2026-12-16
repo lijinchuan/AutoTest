@@ -12,6 +12,7 @@ namespace AutoTest.Biz.SimulateServer
         {
             manhttpserver.Handlers.Add(new RESTfulApiHandlerBase(HMethod.GET, "/index", new List<string>() { }, new DefaultHander()));
             manhttpserver.Handlers.Add(new ApiSimulateHandler());
+            manhttpserver.Handlers.Add(new DataApiHandler());
             manhttpserver.Handlers.Add(new RemoteControlHandler());
         }
 

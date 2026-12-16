@@ -42,6 +42,11 @@ namespace AutoTest.UI
                 AutoTest.Data.DataStoreSwitcher.Init();
             }
             catch { }
+
+            // 影子目录：读开关配置；启用时在后台按当前数据全量重建，不阻塞启动
+            AutoTest.Data.ShadowWorkspace.LoadConfig();
+            AutoTest.Data.ShadowWorkspace.RebuildInBackground();
+
             Process[] pa = Process.GetProcesses();//获取当前进程数组。
             try
             {

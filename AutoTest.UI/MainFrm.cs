@@ -63,6 +63,20 @@ namespace AutoTest.UI
             RefreshApiQueueStatus();
 
             TSThreadPoolStatus.ForeColor = Color.Blue;
+
+            // 文件菜单下新增“影子目录”：把左侧树/用例/脚本镜像成磁盘文件供 AI 读取，
+            // 软件里每次保存/删除都会增量同步过去
+            var menuShadowWorkspace = new ToolStripMenuItem("影子目录");
+            menuShadowWorkspace.Click += 影子目录ToolStripMenuItem_Click;
+            MenItem_File.DropDownItems.Insert(0, menuShadowWorkspace);
+        }
+
+        private void 影子目录ToolStripMenuItem_Click(object sender, EventArgs e)
+        {
+            using (var dlg = new SubForm.ShadowWorkspaceDlg())
+            {
+                dlg.ShowDialog(this);
+            }
         }
 
         private void TSBar_Click(object sender, EventArgs e)

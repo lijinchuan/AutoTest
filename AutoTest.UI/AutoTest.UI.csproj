@@ -300,6 +300,9 @@
     <Compile Include="SubForm\ServerSettingDlg.cs">
       <SubType>Form</SubType>
     </Compile>
+    <Compile Include="SubForm\ShadowWorkspaceDlg.cs">
+      <SubType>Form</SubType>
+    </Compile>
     <Compile Include="SubForm\ServerSettingDlg.Designer.cs">
       <DependentUpon>ServerSettingDlg.cs</DependentUpon>
     </Compile>

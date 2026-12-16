@@ -37,6 +37,9 @@
   </PropertyGroup>
   <ItemGroup>
     <Reference Include="System" />
+    <Reference Include="Newtonsoft.Json, Version=13.0.0.0, Culture=neutral, PublicKeyToken=30ad4fe6b2a6aeed, processorArchitecture=MSIL">
+      <HintPath>..\packages\Newtonsoft.Json.13.0.1\lib\net45\Newtonsoft.Json.dll</HintPath>
+    </Reference>
   </ItemGroup>
   <Choose>
     <When Condition="('$(VisualStudioVersion)' == '10.0' or '$(VisualStudioVersion)' == '') and '$(TargetFrameworkVersion)' == 'v3.5'">
@@ -52,9 +55,14 @@
   </Choose>
   <ItemGroup>
     <Compile Include="CronHelperTests.cs" />
+    <Compile Include="ShadowWorkspaceTests.cs" />
     <Compile Include="Properties\AssemblyInfo.cs" />
   </ItemGroup>
   <ItemGroup>
+    <ProjectReference Include="..\AutoTest.Domain\AutoTest.Domain.csproj">
+      <Project>{8E857C55-C682-4241-834F-F3E43C49F255}</Project>
+      <Name>AutoTest.Domain</Name>
+    </ProjectReference>
     <ProjectReference Include="..\AutoTest.Biz\AutoTest.Biz.csproj">
       <Project>{0DDDC35D-3534-43AA-A308-BADDA3C6C7A6}</Project>
       <Name>AutoTest.Biz</Name>
