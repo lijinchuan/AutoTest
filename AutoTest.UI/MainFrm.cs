@@ -130,6 +130,12 @@ namespace AutoTest.UI
                 settings.CefCommandLineArgs.Add("--disable-gpu-compositing", "1");
                 settings.CefCommandLineArgs.Add("--disable-gpu", "1");
 
+                // 远程桌面断开/窗口被遮挡时仍保持渲染，否则远程控制画面会黑屏/卡住
+                settings.CefCommandLineArgs.Add("--disable-features", "CalculateNativeWinOcclusion");
+                settings.CefCommandLineArgs.Add("--disable-backgrounding-occluded-windows", "1");
+                settings.CefCommandLineArgs.Add("--disable-renderer-backgrounding", "1");
+                settings.CefCommandLineArgs.Add("--disable-background-timer-throttling", "1");
+
                 // 限制JS堆内存大小，防止渲染进程内存泄漏
                 settings.CefCommandLineArgs.Add("--js-flags", "--max-old-space-size=512");
 

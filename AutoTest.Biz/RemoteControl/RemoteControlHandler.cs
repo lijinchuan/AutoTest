@@ -264,7 +264,7 @@ body{background:#1a1a1a;display:flex;flex-direction:column;align-items:center;ju
       status=document.getElementById('status'),
       isDown=false,pending=null,moving=false,
       inflight=false,currentUrl='',
-      pollDelay=60,minDelay=40,maxDelay=300,
+      pollDelay=0,minDelay=0,maxDelay=300,
       lastFrameDone=0,
       zoomScale=1,minZoom=1,maxZoom=3,
       panX=0,panY=0,panStartX=0,panStartY=0,startPanX=0,startPanY=0,isPanning=false,panMoved=false,tapMaxMove=8,
@@ -379,7 +379,7 @@ body{background:#1a1a1a;display:flex;flex-direction:column;align-items:center;ju
               });
               renderStatus(frameSize);
 
-              pollDelay=Math.max(minDelay,Math.min(maxDelay,Math.round(metricAvg.total*0.25)));
+              pollDelay=minDelay;
               resolve();
             };
             img.onerror=function(){
@@ -590,7 +590,7 @@ body{background:#1a1a1a;display:flex;flex-direction:column;align-items:center;ju
       quality:parseInt(document.getElementById('rq').value)||70
     };
     postJson('setregion',d,function(){});
-    pollDelay=50;
+    pollDelay=minDelay;
   };
 })();
 </script>

@@ -1,5 +1,6 @@
 using AutoTest.Biz.RemoteControl;
 using CefSharp;
+using CefSharp.DevTools.Page;
 using CefSharp.WinForms;
 using System;
 using System.Collections.Generic;
@@ -22,15 +23,21 @@ namespace AutoTest.UI.WebBrowser
             public int LastCaptureTick;
             public int LastInvalidateTick;
             public int Capturing;
+            public Rectangle ScreenRect;
+            public int LastRectTick;
+            public bool RectValid;
+            public Form TrackedForm;
         }
 
         private static readonly object locker = new object();
         private static readonly Dictionary<ChromiumWebBrowser, BrowserCaptureState> browserStates = new Dictionary<ChromiumWebBrowser, BrowserCaptureState>();
         private static bool initialized = false;
-        private const int CaptureRefreshIntervalMs = 80;
-        private const int CaptureTimeoutMs = 1200;
+        private const int CaptureRefreshIntervalMs = 33;
+        private const int CaptureTimeoutMs = 800;
         private const int MaxFrameAgeMs = 500;
-        private const int InvalidateMinIntervalMs = 350;
+        private const int InvalidateMinIntervalMs = 150;
+        private const int RectRefreshIntervalMs = 1000;
+        private const int OverlayJpegQuality = 70;
 
         public static void Register(ChromiumWebBrowser browser)
         {
@@ -48,6 +55,79 @@ namespace AutoTest.UI.WebBrowser
             }
 
             browser.Disposed += Browser_Disposed;
+            browser.LocationChanged += Browser_GeometryChanged;
+            browser.SizeChanged += Browser_GeometryChanged;
+            browser.VisibleChanged += Browser_GeometryChanged;
+            browser.ParentChanged += Browser_ParentChanged;
+            browser.HandleCreated += Browser_GeometryChanged;
+        }
+
+        private static void Browser_ParentChanged(object sender, EventArgs e)
+        {
+            var browser = sender as ChromiumWebBrowser;
+            if (browser == null)
+                return;
+
+            BrowserCaptureState state;
+            lock (locker)
+            {
+                if (!browserStates.TryGetValue(browser, out state))
+                    return;
+            }
+
+            lock (state.SyncRoot)
+            {
+                state.RectValid = false;
+            }
+
+            //主窗口移动/缩放时子控件不会触发LocationChanged，需要跟踪顶层窗体
+            Form form = null;
+            try
+            {
+                form = browser.FindForm();
+            }
+            catch
+            {
+            }
+
+            Form oldForm;
+            lock (state.SyncRoot)
+            {
+                if (ReferenceEquals(state.TrackedForm, form))
+                    return;
+                oldForm = state.TrackedForm;
+                state.TrackedForm = form;
+            }
+
+            if (oldForm != null)
+            {
+                oldForm.LocationChanged -= Browser_GeometryChanged;
+                oldForm.SizeChanged -= Browser_GeometryChanged;
+            }
+            if (form != null)
+            {
+                form.LocationChanged += Browser_GeometryChanged;
+                form.SizeChanged += Browser_GeometryChanged;
+            }
+        }
+
+        private static void Browser_GeometryChanged(object sender, EventArgs e)
+        {
+            var browser = sender as ChromiumWebBrowser;
+            if (browser == null)
+                return;
+
+            BrowserCaptureState state;
+            lock (locker)
+            {
+                if (!browserStates.TryGetValue(browser, out state))
+                    return;
+            }
+
+            lock (state.SyncRoot)
+            {
+                state.RectValid = false;
+            }
         }
 
         private static void Browser_Disposed(object sender, EventArgs e)
@@ -56,6 +136,11 @@ namespace AutoTest.UI.WebBrowser
                 return;
 
             browser.Disposed -= Browser_Disposed;
+            browser.LocationChanged -= Browser_GeometryChanged;
+            browser.SizeChanged -= Browser_GeometryChanged;
+            browser.VisibleChanged -= Browser_GeometryChanged;
+            browser.ParentChanged -= Browser_ParentChanged;
+            browser.HandleCreated -= Browser_GeometryChanged;
 
             BrowserCaptureState state = null;
             lock (locker)
@@ -63,6 +148,21 @@ namespace AutoTest.UI.WebBrowser
                 if (browserStates.TryGetValue(browser, out state))
                 {
                     browserStates.Remove(browser);
+                }
+            }
+
+            if (state != null)
+            {
+                Form form;
+                lock (state.SyncRoot)
+                {
+                    form = state.TrackedForm;
+                    state.TrackedForm = null;
+                }
+                if (form != null)
+                {
+                    form.LocationChanged -= Browser_GeometryChanged;
+                    form.SizeChanged -= Browser_GeometryChanged;
                 }
             }
 
@@ -97,58 +197,38 @@ namespace AutoTest.UI.WebBrowser
                 if (initialized)
                     return;
 
-                ScreenCaptureService.Instance.CefOverlayCaptureProvider = CaptureOverlay;
+                ScreenCaptureService.Instance.CefOverlayPainter = PaintOverlay;
                 initialized = true;
             }
         }
 
-        private static Bitmap CaptureOverlay(Rectangle captureRegion)
+        private static void PaintOverlay(Graphics g, Rectangle captureRegion)
         {
+            if (captureRegion.Width <= 0 || captureRegion.Height <= 0)
+                return;
+
             List<KeyValuePair<ChromiumWebBrowser, BrowserCaptureState>> snapshot;
             lock (locker)
             {
                 snapshot = browserStates.Where(p => p.Key != null && !p.Key.IsDisposed).ToList();
             }
 
-            if (snapshot.Count == 0 || captureRegion.Width <= 0 || captureRegion.Height <= 0)
-                return null;
+            if (snapshot.Count == 0)
+                return;
 
-            var overlay = new Bitmap(captureRegion.Width, captureRegion.Height, PixelFormat.Format32bppArgb);
-            var hasDraw = false;
+            g.CompositingMode = System.Drawing.Drawing2D.CompositingMode.SourceOver;
 
-            using (var g = Graphics.FromImage(overlay))
+            foreach (var item in snapshot)
             {
-                g.Clear(Color.Transparent);
-
-                foreach (var item in snapshot)
-                {
-                    DrawSingleBrowser(item.Key, item.Value, captureRegion, g, ref hasDraw);
-                }
+                DrawSingleBrowser(item.Key, item.Value, captureRegion, g);
             }
-
-            if (!hasDraw)
-            {
-                overlay.Dispose();
-                return null;
-            }
-
-            return overlay;
         }
 
-        private static void DrawSingleBrowser(ChromiumWebBrowser browser, BrowserCaptureState state, Rectangle captureRegion, Graphics g, ref bool hasDraw)
+        private static void DrawSingleBrowser(ChromiumWebBrowser browser, BrowserCaptureState state, Rectangle captureRegion, Graphics g)
         {
-            Rectangle browserRect = Rectangle.Empty;
-            if (!TryInvoke(browser, () =>
-            {
-                if (!browser.IsHandleCreated || browser.Width <= 0 || browser.Height <= 0 || !browser.Visible || !browser.IsBrowserInitialized)
-                    return false;
-
-                browserRect = browser.RectangleToScreen(new Rectangle(0, 0, browser.Width, browser.Height));
-                return true;
-            }))
-            {
+            Rectangle browserRect;
+            if (!TryGetBrowserRect(browser, state, out browserRect))
                 return;
-            }
 
             if (browserRect.Width <= 0 || browserRect.Height <= 0)
                 return;
@@ -179,8 +259,47 @@ namespace AutoTest.UI.WebBrowser
 
                 var destRect = new Rectangle(hit.X - captureRegion.X, hit.Y - captureRegion.Y, srcRect.Width, srcRect.Height);
                 g.DrawImage(state.Frame, destRect, srcRect, GraphicsUnit.Pixel);
-                hasDraw = true;
             }
+        }
+
+        /// <summary>
+        /// 获取浏览器屏幕位置，优先使用缓存（由布局事件失效），避免每帧同步Invoke到UI线程
+        /// </summary>
+        private static bool TryGetBrowserRect(ChromiumWebBrowser browser, BrowserCaptureState state, out Rectangle rect)
+        {
+            var now = Environment.TickCount;
+            lock (state.SyncRoot)
+            {
+                if (state.RectValid && unchecked(now - state.LastRectTick) < RectRefreshIntervalMs)
+                {
+                    rect = state.ScreenRect;
+                    return true;
+                }
+            }
+
+            Rectangle current = Rectangle.Empty;
+            if (!TryInvoke(browser, () =>
+            {
+                if (!browser.IsHandleCreated || browser.Width <= 0 || browser.Height <= 0 || !browser.Visible || !browser.IsBrowserInitialized)
+                    return false;
+
+                current = browser.RectangleToScreen(new Rectangle(0, 0, browser.Width, browser.Height));
+                return true;
+            }))
+            {
+                rect = Rectangle.Empty;
+                return false;
+            }
+
+            lock (state.SyncRoot)
+            {
+                state.ScreenRect = current;
+                state.LastRectTick = now;
+                state.RectValid = true;
+            }
+
+            rect = current;
+            return true;
         }
 
         private static void TryRefreshFrameAsync(ChromiumWebBrowser browser, BrowserCaptureState state)
@@ -206,8 +325,9 @@ namespace AutoTest.UI.WebBrowser
                     var needInvalidate = false;
                     lock (state.SyncRoot)
                     {
-                        var frameAge = state.Frame == null ? int.MaxValue : unchecked(now - state.LastCaptureTick);
-                        var invalidateAge = unchecked(now - state.LastInvalidateTick);
+                        var currentTick = Environment.TickCount;
+                        var frameAge = state.Frame == null ? int.MaxValue : unchecked(currentTick - state.LastCaptureTick);
+                        var invalidateAge = unchecked(currentTick - state.LastInvalidateTick);
                         needInvalidate = state.Frame == null || (frameAge >= CaptureRefreshIntervalMs && invalidateAge >= InvalidateMinIntervalMs);
                     }
 
@@ -222,6 +342,8 @@ namespace AutoTest.UI.WebBrowser
                             if (host == null)
                                 return false;
 
+                            //远程桌面断开等场景下CEF可能被标记为隐藏而停止出帧，强制恢复可见并重绘
+                            host.WasHidden(false);
                             host.Invalidate(PaintElementType.View);
                             return true;
                         }))
@@ -233,7 +355,8 @@ namespace AutoTest.UI.WebBrowser
                         }
                     }
 
-                    var captureTask = browser.CaptureScreenshotAsync();
+                    //用JPEG代替默认PNG，CEF编码和托管端解码都快很多
+                    var captureTask = browser.CaptureScreenshotAsync(CaptureScreenshotFormat.Jpeg, OverlayJpegQuality);
                     var completed = await Task.WhenAny(captureTask, Task.Delay(CaptureTimeoutMs)).ConfigureAwait(false);
                     if (completed != captureTask)
                         return;

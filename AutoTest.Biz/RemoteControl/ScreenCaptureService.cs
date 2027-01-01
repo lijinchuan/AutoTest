@@ -16,6 +16,9 @@ namespace AutoTest.Biz.RemoteControl
         public static ScreenCaptureService Instance => _instance;
 
         private Rectangle? _windowRelativeRegion;
+        private readonly object _captureLock = new object();
+        private Bitmap _fullBuffer;
+        private Bitmap _cropBuffer;
 
         private ScreenCaptureService() { }
 
@@ -53,9 +56,9 @@ namespace AutoTest.Biz.RemoteControl
         public long JpegQuality { get; set; } = 70;
 
         /// <summary>
-        /// CEF截图覆盖层提供器（参数为屏幕坐标捕获区域）
+        /// CEF截图覆盖层绘制器（参数为画布和屏幕坐标捕获区域）
         /// </summary>
-        public Func<Rectangle, Bitmap> CefOverlayCaptureProvider { get; set; }
+        public Action<Graphics, Rectangle> CefOverlayPainter { get; set; }
 
         /// <summary>
         /// 切换到后一个Tab命令（由UI层注入）
@@ -69,7 +72,10 @@ namespace AutoTest.Biz.RemoteControl
         {
             if (width <= 0 || height <= 0)
                 throw new ArgumentException("宽度和高度必须大于0");
-            _windowRelativeRegion = new Rectangle(x, y, width, height);
+            lock (_captureLock)
+            {
+                _windowRelativeRegion = new Rectangle(x, y, width, height);
+            }
         }
 
         /// <summary>
@@ -100,6 +106,14 @@ namespace AutoTest.Biz.RemoteControl
 
         public CaptureFrameResult CaptureJpegFrame()
         {
+            lock (_captureLock)
+            {
+                return CaptureJpegFrameCore();
+            }
+        }
+
+        private CaptureFrameResult CaptureJpegFrameCore()
+        {
             var totalSw = Stopwatch.StartNew();
             var captureSw = Stopwatch.StartNew();
             var hwnd = CurrentWindowHandle;
@@ -126,76 +140,114 @@ namespace AutoTest.Biz.RemoteControl
 
             CaptureRegion = new Rectangle(fullRect.Left + localClipped.X, fullRect.Top + localClipped.Y, localClipped.Width, localClipped.Height);
 
-            using (var fullBmp = new Bitmap(fullRect.Width, fullRect.Height, PixelFormat.Format32bppArgb))
+            //复用缓冲区，避免每帧分配整窗大小位图导致LOH频繁GC
+            var fullBmp = EnsureBuffer(ref _fullBuffer, fullRect.Width, fullRect.Height, PixelFormat.Format32bppArgb);
+            //清空缓冲区，避免PrintWindow未写入时把上一帧残留内容误判为抓取成功
+            using (var g = Graphics.FromImage(fullBmp))
             {
-                var captured = TryCaptureWindow(hwnd, fullBmp);
-                if (!captured)
-                    throw new InvalidOperationException("抓取主窗口失败");
-                captureSw.Stop();
+                g.Clear(Color.Black);
+            }
 
-                using (var cropBmp = fullBmp.Clone(localClipped, PixelFormat.Format32bppArgb))
+            if (!TryCaptureWindow(hwnd, fullBmp, IsSessionDisplayActive()))
+                throw new InvalidOperationException("抓取主窗口失败");
+
+            var cropBmp = EnsureBuffer(ref _cropBuffer, localClipped.Width, localClipped.Height, PixelFormat.Format32bppArgb);
+            CopyRegion(fullBmp, localClipped, cropBmp);
+            captureSw.Stop();
+
+            var overlaySw = Stopwatch.StartNew();
+            ComposeCefOverlay(cropBmp, CaptureRegion);
+            overlaySw.Stop();
+
+            var encodeSw = Stopwatch.StartNew();
+            //EncoderParameters/EncoderParameter 包装了非托管 GDI+ 句柄，每次截图都必须释放，否则会持续累积
+            using (var encoderParams = new EncoderParameters(1))
+            using (var ms = new MemoryStream())
+            {
+                encoderParams.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, JpegQuality);
+                cropBmp.Save(ms, JpegEncoder, encoderParams);
+                encodeSw.Stop();
+                totalSw.Stop();
+
+                var bytes = ms.ToArray();
+                var metrics = new CaptureFrameMetrics
                 {
-                    var overlaySw = Stopwatch.StartNew();
-                    ComposeCefOverlay(cropBmp, CaptureRegion);
-                    overlaySw.Stop();
+                    CaptureMs = captureSw.ElapsedMilliseconds,
+                    OverlayMs = overlaySw.ElapsedMilliseconds,
+                    EncodeMs = encodeSw.ElapsedMilliseconds,
+                    TotalMs = totalSw.ElapsedMilliseconds,
+                    Width = cropBmp.Width,
+                    Height = cropBmp.Height,
+                    ByteSize = bytes.Length,
+                    CapturedAtUtc = DateTime.UtcNow
+                };
 
-                    var encodeSw = Stopwatch.StartNew();
-                    var encoder = GetJpegEncoder();
-                    //EncoderParameters/EncoderParameter 包装了非托管 GDI+ 句柄，每次截图都必须释放，否则会持续累积
-                    using (var encoderParams = new EncoderParameters(1))
-                    using (var ms = new MemoryStream())
-                    {
-                        encoderParams.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, JpegQuality);
-                        cropBmp.Save(ms, encoder, encoderParams);
-                        encodeSw.Stop();
-                        totalSw.Stop();
-
-                        var bytes = ms.ToArray();
-                        var metrics = new CaptureFrameMetrics
-                        {
-                            CaptureMs = captureSw.ElapsedMilliseconds,
-                            OverlayMs = overlaySw.ElapsedMilliseconds,
-                            EncodeMs = encodeSw.ElapsedMilliseconds,
-                            TotalMs = totalSw.ElapsedMilliseconds,
-                            Width = cropBmp.Width,
-                            Height = cropBmp.Height,
-                            ByteSize = bytes.Length,
-                            CapturedAtUtc = DateTime.UtcNow
-                        };
-
-                        return new CaptureFrameResult
-                        {
-                            Bytes = bytes,
-                            Metrics = metrics
-                        };
-                    }
-                }
+                return new CaptureFrameResult
+                {
+                    Bytes = bytes,
+                    Metrics = metrics
+                };
             }
         }
 
-        private void ComposeCefOverlay(Bitmap baseBmp, Rectangle captureRegion)
+        private static Bitmap EnsureBuffer(ref Bitmap buffer, int width, int height, PixelFormat format)
         {
-            var provider = CefOverlayCaptureProvider;
-            if (provider == null)
+            if (buffer != null && buffer.Width == width && buffer.Height == height)
+                return buffer;
+
+            buffer?.Dispose();
+            buffer = new Bitmap(width, height, format);
+            return buffer;
+        }
+
+        private static void CopyRegion(Bitmap source, Rectangle srcRect, Bitmap target)
+        {
+            //逐行复制像素，避免Clone每帧分配大对象，也不依赖HDC之间的BitBlt
+            var srcData = source.LockBits(srcRect, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+            try
+            {
+                var dstRect = new Rectangle(0, 0, srcRect.Width, srcRect.Height);
+                var dstData = target.LockBits(dstRect, ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb);
+                try
+                {
+                    var rowBytes = srcRect.Width * 4;
+                    var rowBuffer = new byte[rowBytes];
+                    for (int y = 0; y < srcRect.Height; y++)
+                    {
+                        Marshal.Copy(IntPtr.Add(srcData.Scan0, y * srcData.Stride), rowBuffer, 0, rowBytes);
+                        Marshal.Copy(rowBuffer, 0, IntPtr.Add(dstData.Scan0, y * dstData.Stride), rowBytes);
+                    }
+                }
+                finally
+                {
+                    target.UnlockBits(dstData);
+                }
+            }
+            finally
+            {
+                source.UnlockBits(srcData);
+            }
+        }
+
+        private void ComposeCefOverlay(Bitmap target, Rectangle captureRegion)
+        {
+            var painter = CefOverlayPainter;
+            if (painter == null)
                 return;
 
             try
             {
-                using (var overlay = provider(captureRegion))
+                using (var g = Graphics.FromImage(target))
                 {
-                    if (overlay == null)
-                        return;
-
-                    using (var g = Graphics.FromImage(baseBmp))
-                    {
-                        g.DrawImage(overlay, 0, 0, baseBmp.Width, baseBmp.Height);
-                    }
+                    painter(g, captureRegion);
                 }
             }
             catch
             {
             }
         }
+
+        private static readonly ImageCodecInfo JpegEncoder = GetJpegEncoder();
 
         private static ImageCodecInfo GetJpegEncoder()
         {
@@ -210,8 +262,21 @@ namespace AutoTest.Biz.RemoteControl
         private const uint PW_RENDERFULLCONTENT = 0x00000002;
         private const int SRCCOPY = 0x00CC0020;
 
-        private static bool TryCaptureWindow(IntPtr hwnd, Bitmap target)
+        private static bool TryCaptureWindow(IntPtr hwnd, Bitmap target, bool sessionDisplayActive)
         {
+            if (!sessionDisplayActive)
+            {
+                //远程桌面断开或无显示会话时，DWM合成表面不可用，PW_RENDERFULLCONTENT和屏幕拷贝会变慢或拿到黑图，
+                //直接让窗口自己通过WM_PRINT绘制，不依赖显示输出
+                if (TryPrintWindow(hwnd, target, 0) && !IsNearlyBlack(target))
+                    return true;
+
+                if (TryPrintWindow(hwnd, target, PW_RENDERFULLCONTENT) && !IsNearlyBlack(target))
+                    return true;
+
+                return TryBitBltWindow(hwnd, target);
+            }
+
             if (TryPrintWindow(hwnd, target, PW_RENDERFULLCONTENT) && !IsNearlyBlack(target))
                 return true;
 
@@ -222,6 +287,75 @@ namespace AutoTest.Biz.RemoteControl
                 return true;
 
             return TryBitBltWindow(hwnd, target);
+        }
+
+        private static readonly int CurrentSessionId = GetCurrentSessionId();
+        private static int _sessionCheckTick;
+        private static bool _sessionDisplayActive = true;
+
+        /// <summary>
+        /// 当前会话是否有可用显示输出（远程桌面断开、锁屏等情况下为false）
+        /// </summary>
+        private static bool IsSessionDisplayActive()
+        {
+            var now = Environment.TickCount;
+            if (unchecked((uint)(now - _sessionCheckTick)) < 500)
+                return _sessionDisplayActive;
+
+            var active = QuerySessionDisplayActive();
+            _sessionDisplayActive = active;
+            _sessionCheckTick = now;
+            return active;
+        }
+
+        private static bool QuerySessionDisplayActive()
+        {
+            try
+            {
+                if (GetForegroundWindow() == IntPtr.Zero)
+                    return false;
+
+                IntPtr buffer;
+                int bytes;
+                if (WTSQuerySessionInformation(IntPtr.Zero, CurrentSessionId, WTS_CONNECT_STATE, out buffer, out bytes)
+                    && buffer != IntPtr.Zero)
+                {
+                    try
+                    {
+                        if (bytes >= 4)
+                        {
+                            var state = Marshal.ReadInt32(buffer);
+                            //WTSActive=0, WTSConnected=1, WTSShadow=3
+                            return state == 0 || state == 1 || state == 3;
+                        }
+                    }
+                    finally
+                    {
+                        WTSFreeMemory(buffer);
+                    }
+                }
+
+                return true;
+            }
+            catch
+            {
+                return true;
+            }
+        }
+
+        private static int GetCurrentSessionId()
+        {
+            try
+            {
+                using (var p = Process.GetCurrentProcess())
+                {
+                    return p.SessionId;
+                }
+            }
+            catch
+            {
+                return -1;
+            }
         }
 
         private static bool TryPrintWindow(IntPtr hwnd, Bitmap target, uint flags)
@@ -283,20 +417,36 @@ namespace AutoTest.Biz.RemoteControl
 
         private static bool IsNearlyBlack(Bitmap bmp)
         {
+            if (bmp.Width <= 0 || bmp.Height <= 0)
+                return true;
+
             int sampleX = Math.Max(1, bmp.Width / 8);
             int sampleY = Math.Max(1, bmp.Height / 8);
             int total = 0;
             int black = 0;
 
-            for (int y = 0; y < bmp.Height; y += sampleY)
+            //用LockBits代替GetPixel，避免逐像素跨托管边界调用
+            var data = bmp.LockBits(new Rectangle(0, 0, bmp.Width, bmp.Height), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+            try
             {
-                for (int x = 0; x < bmp.Width; x += sampleX)
+                for (int y = 0; y < bmp.Height; y += sampleY)
                 {
-                    total++;
-                    var c = bmp.GetPixel(x, y);
-                    if (c.R < 12 && c.G < 12 && c.B < 12)
-                        black++;
+                    var rowPtr = IntPtr.Add(data.Scan0, y * data.Stride);
+                    for (int x = 0; x < bmp.Width; x += sampleX)
+                    {
+                        total++;
+                        var px = Marshal.ReadInt32(rowPtr, x * 4);
+                        var b = px & 0xFF;
+                        var g = (px >> 8) & 0xFF;
+                        var r = (px >> 16) & 0xFF;
+                        if (r < 12 && g < 12 && b < 12)
+                            black++;
+                    }
                 }
+            }
+            finally
+            {
+                bmp.UnlockBits(data);
             }
 
             return total > 0 && (black * 100 / total) >= 95;
@@ -337,7 +487,7 @@ namespace AutoTest.Biz.RemoteControl
 
                         using (var popupBmp = new Bitmap(popupRect.Width, popupRect.Height, PixelFormat.Format32bppArgb))
                         {
-                            if (TryCaptureWindow(candidate, popupBmp))
+                            if (TryCaptureWindow(candidate, popupBmp, IsSessionDisplayActive()))
                             {
                                 g.DrawImage(popupBmp, dstRect, srcRect, GraphicsUnit.Pixel);
                             }
@@ -411,8 +561,18 @@ namespace AutoTest.Biz.RemoteControl
 
         private const uint GW_OWNER = 4;
         private const int GWL_STYLE = -16;
+        private const int WTS_CONNECT_STATE = 8;
         private const long WS_CHILD = 0x40000000L;
         private const long WS_POPUP = unchecked((int)0x80000000);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetForegroundWindow();
+
+        [DllImport("wtsapi32.dll", SetLastError = true)]
+        private static extern bool WTSQuerySessionInformation(IntPtr hServer, int sessionId, int wtsInfoClass, out IntPtr ppBuffer, out int pBytes);
+
+        [DllImport("wtsapi32.dll")]
+        private static extern void WTSFreeMemory(IntPtr pMemory);
 
         [DllImport("user32.dll")]
         private static extern bool PrintWindow(IntPtr hwnd, IntPtr hdcBlt, uint nFlags);
