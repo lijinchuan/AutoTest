@@ -1,7 +1,4 @@
 ﻿using AutoTest.Biz;
-using AutoTest.Biz.SimulateServer;
-using AutoTest.Data;
-using AutoTest.Domain.Entity;
 using LJC.FrameWorkV3.Net.HTTP.Server;
 using Newtonsoft.Json;
 using System;
@@ -101,8 +98,7 @@ namespace AutoTest.Biz.RemoteControl
                             request.GetContent(),
                             new { caseId = 0, parameters = "" });
 
-                        var apiParams = ParseApiParams(req.parameters);
-                        var result = EnqueueApiTask(req.caseId, apiParams);
+                        var result = RemoteControlActions.InvokeApi(req.caseId, req.parameters);
 
                         response.ContentType = "application/json;charset=utf-8";
                         response.Content = JsonConvert.SerializeObject(result);
@@ -145,59 +141,6 @@ namespace AutoTest.Biz.RemoteControl
         {
             response.ContentType = "application/json;charset=utf-8";
             response.Content = "{\"code\":200}";
-        }
-
-        private static Dictionary<string, string> ParseApiParams(string parameters)
-        {
-            if (string.IsNullOrWhiteSpace(parameters))
-            {
-                return new Dictionary<string, string>();
-            }
-
-            var raw = JsonConvert.DeserializeObject<Dictionary<string, object>>(parameters);
-            var dic = new Dictionary<string, string>();
-            if (raw == null)
-            {
-                return dic;
-            }
-
-            foreach (var kv in raw)
-            {
-                dic[kv.Key] = kv.Value == null ? string.Empty : kv.Value.ToString();
-            }
-
-            return dic;
-        }
-
-        private static object EnqueueApiTask(int caseId, Dictionary<string, string> apiParams)
-        {
-            if (caseId <= 0)
-            {
-                return new { code = 400, message = "CaseId不能为空", taskId = 0 };
-            }
-
-            var newTask = new TaskBiz().CreateTask(caseId);
-            if (newTask == null)
-            {
-                return new { code = 404, message = "没有找到任务", taskId = 0 };
-            }
-
-            var addReq = new APITaskRequest
-            {
-                CaseId = caseId,
-                CDate = DateTime.Now,
-                Params = apiParams,
-                State = 0
-            };
-
-            DataStoreSwitcher.Current.Insert(nameof(APITaskRequest), addReq);
-            if (!ApiTaskTrigger.TryEnqueue(newTask, addReq))
-            {
-                DataStoreSwitcher.Current.Delete<APITaskRequest>(nameof(APITaskRequest), addReq.Id);
-                return new { code = 429, message = "队列已满", taskId = 0 };
-            }
-
-            return new { code = 200, message = "已提交", taskId = addReq.Id };
         }
 
         private static string NormalizeUrl(string url)

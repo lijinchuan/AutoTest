@@ -32,6 +32,18 @@
     <WarningLevel>4</WarningLevel>
   </PropertyGroup>
   <ItemGroup>
+    <Reference Include="LJC.FrameWork">
+      <HintPath>..\Lib\LJC.FrameWork.dll</HintPath>
+    </Reference>
+    <Reference Include="LJC.FrameWork.Net">
+      <HintPath>..\Lib\LJC.FrameWork.Net.dll</HintPath>
+    </Reference>
+    <Reference Include="LJC.FrameWork.SOA">
+      <HintPath>..\Lib\LJC.FrameWork.SOA.dll</HintPath>
+    </Reference>
+    <Reference Include="Ljc.Com.IMChat.Contract">
+      <HintPath>..\Lib\Ljc.Com.IMChat.Contract.dll</HintPath>
+    </Reference>
     <Reference Include="LJC.FrameWorkV3">
       <HintPath>..\Lib\LJC.FrameWorkV3.dll</HintPath>
     </Reference>
@@ -42,6 +54,7 @@
       <HintPath>..\packages\Newtonsoft.Json.13.0.1\lib\net45\Newtonsoft.Json.dll</HintPath>
     </Reference>
     <Reference Include="System" />
+    <Reference Include="System.Configuration" />
     <Reference Include="System.Core" />
     <Reference Include="System.Drawing" />
     <Reference Include="System.Core" />
@@ -65,9 +78,12 @@
     <Compile Include="Data\SqliteStore.cs" />
     <Compile Include="Data\ShadowStore.cs" />
     <Compile Include="Data\ShadowWorkspace.cs" />
+    <Compile Include="IMChatService\AutoTestRemoteService.cs" />
+    <Compile Include="IMChatService\AutoTestRemoteServiceManager.cs" />
     <Compile Include="Properties\AssemblyInfo.cs" />
     <Compile Include="RecoverManager.cs" />
     <Compile Include="RuntimeConfig.cs" />
+    <Compile Include="RemoteControl\RemoteControlActions.cs" />
     <Compile Include="RemoteControl\RemoteControlHandler.cs" />
     <Compile Include="RemoteControl\ScreenCaptureService.cs" />
     <Compile Include="RemoteControl\Win32MouseSimulator.cs" />
@@ -87,6 +103,11 @@
       <Project>{8E857C55-C682-4241-834F-F3E43C49F255}</Project>
       <Name>AutoTest.Domain</Name>
     </ProjectReference>
+  </ItemGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="RemoteControl\RemoteControlPage.html">
+      <LogicalName>AutoTest.Biz.RemoteControl.RemoteControlPage.html</LogicalName>
+    </EmbeddedResource>
   </ItemGroup>
   <ItemGroup>
     <None Include="app.config" />

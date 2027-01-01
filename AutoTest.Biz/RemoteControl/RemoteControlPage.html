@@ -1,0 +1,566 @@
+﻿<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1.0,maximum-scale=1.0,user-scalable=no">
+<title>AutoTest远程控制</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+html,body{height:100%}
+body{background:#1a1a1a;color:#ddd;font-family:-apple-system,"Segoe UI",Roboto,monospace;display:flex;flex-direction:column;overflow:hidden;-webkit-user-select:none;user-select:none}
+#bar{flex:0 0 auto;display:flex;align-items:center;flex-wrap:wrap;gap:6px;padding:6px 8px;background:#242424;border-bottom:1px solid #3a3a3a;font-size:12px}
+#title{font-weight:bold;color:#eee}
+#status{color:#8bc34a;flex:1 1 120px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+button{padding:4px 10px;background:#3d3d3d;border:1px solid #5a5a5a;border-radius:4px;color:#ddd;font-size:12px;cursor:pointer}
+button:active{background:#2a6db3;border-color:#4a94e0;color:#fff}
+#wrap{position:relative;flex:1 1 auto;display:flex;align-items:center;justify-content:center;overflow:hidden;touch-action:none;min-height:0}
+#screen{display:block;max-width:100%;max-height:100%;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none;touch-action:none;transform-origin:center center;cursor:crosshair}
+#screen.empty{width:100%;height:60%;visibility:hidden}
+#hint{position:absolute;left:0;right:0;bottom:6px;text-align:center;color:#888;font-size:11px;pointer-events:none}
+#panHandle{position:absolute;right:8px;top:8px;display:none;padding:6px 10px;background:rgba(30,30,30,.75);border:1px solid #777;border-radius:4px;color:#ddd;font-size:12px;cursor:grab;-webkit-user-select:none;user-select:none;touch-action:none;z-index:5}
+#panHandle.active{background:rgba(33,150,243,.75);border-color:#6ec6ff;color:#fff;cursor:grabbing}
+#panel{flex:0 0 auto;display:none;padding:6px 8px 8px;background:#242424;border-top:1px solid #3a3a3a;font-size:12px;max-height:40vh;overflow-y:auto}
+#panel.open{display:block}
+#panel .row{display:flex;align-items:center;flex-wrap:wrap;gap:4px;margin:3px 0}
+#panel label{color:#aaa;font-size:12px}
+#panel input{padding:3px 4px;background:#333;border:1px solid #555;border-radius:3px;color:#ccc;font-size:12px}
+#rx,#ry,#rw,#rh,#rq{width:64px}
+#cmdCaseId{width:80px}
+#cmdParams{flex:1 1 140px;min-width:100px}
+#msg{flex:1 1 100%;color:#9e9e9e;font-size:11px;word-break:break-all;min-height:14px}
+#loading{position:absolute;left:0;right:0;top:50%;text-align:center;color:#aaa;font-size:13px;pointer-events:none}
+</style>
+</head>
+<body>
+<div id="bar">
+  <span id="title">AutoTest 远程控制</span>
+  <span id="status">连接中...</span>
+  <button id="btnTab" type="button">切换Tab</button>
+  <button id="btnPanel" type="button">设置</button>
+</div>
+<div id="wrap">
+  <img id="screen" class="empty" alt="screen" draggable="false">
+  <div id="loading">正在连接AutoTest...</div>
+  <div id="panHandle">拖动</div>
+  <div id="hint">单指操作屏幕，双指缩放，放大后拖动右上角拖动把移动画面</div>
+</div>
+<div id="panel">
+  <div class="row">
+    <label>截图区域</label>
+    X:<input id="rx" type="number" value="400">
+    Y:<input id="ry" type="number" value="800">
+    W:<input id="rw" type="number" value="300">
+    H:<input id="rh" type="number" value="300">
+    质量:<input id="rq" type="number" value="50" min="10" max="100">
+    <button id="btnApplyRegion" type="button">应用</button>
+  </div>
+  <div class="row">
+    <label>执行命令</label>
+    CaseId:<input id="cmdCaseId" type="number" value="">
+    参数:<input id="cmdParams" type="text" value="" placeholder='{"key":"value"}'>
+    <button id="btnInvoke" type="button">提交执行</button>
+  </div>
+  <div class="row"><span id="msg"></span></div>
+</div>
+<script>
+(function(){
+  var img=document.getElementById('screen'),
+      wrap=document.getElementById('wrap'),
+      panHandle=document.getElementById('panHandle'),
+      statusEl=document.getElementById('status'),
+      loadingEl=document.getElementById('loading'),
+      msgEl=document.getElementById('msg'),
+      panel=document.getElementById('panel'),
+      rx=document.getElementById('rx'),
+      ry=document.getElementById('ry'),
+      rw=document.getElementById('rw'),
+      rh=document.getElementById('rh'),
+      rq=document.getElementById('rq'),
+      cmdCaseId=document.getElementById('cmdCaseId'),
+      cmdParams=document.getElementById('cmdParams');
+
+  var supportsPassive=false;
+  try{
+    var passiveOpts=Object.defineProperty({},'passive',{get:function(){supportsPassive=true;}});
+    window.addEventListener('imchatPassiveProbe',null,passiveOpts);
+    window.removeEventListener('imchatPassiveProbe',null,passiveOpts);
+  }catch(e){}
+
+  function on(el,ev,fn){
+    if(!el){return;}
+    el.addEventListener(ev,fn,supportsPassive?{passive:false}:false);
+  }
+
+  function now(){
+    return (window.performance&&performance.now)?performance.now():Date.now();
+  }
+
+  var inflight=false,
+      initialLoaded=false,
+      currentLoadAt=0,
+      pollDelay=0,
+      failCount=0,
+      userEditedRegion=false,
+      regionFilled=false,
+      lastFrameAt=0,
+      fpsAvg=0,
+      netAvg=0,
+      serverAvg=0,
+      lastError='';
+
+  var zoomScale=1,minZoom=1,maxZoom=3,panX=0,panY=0,
+      panStartX=0,panStartY=0,startPanX=0,startPanY=0,
+      isPanning=false,panMoved=false,tapMaxMove=8,
+      pinchStartDist=0,pinchStartScale=1,isPinching=false;
+
+  var isDown=false,moving=false,pendingMove=null;
+
+  function setMsg(text){
+    msgEl.textContent=text||'';
+  }
+
+  function callAction(name,data,cb,timeoutMs){
+    var finished=false;
+    var timer=window.setTimeout(function(){
+      if(finished){return;}
+      finished=true;
+      if(cb){cb({success:false,errMsg:'请求超时'});}
+    },timeoutMs||10000);
+    function done(res){
+      if(finished){return;}
+      finished=true;
+      window.clearTimeout(timer);
+      if(cb){cb(res||{success:false,errMsg:'无返回'});}
+    }
+    try{
+      if(!window.imchat||typeof window.imchat.action!=='function'){
+        done({success:false,errMsg:'IMChat桥接不可用'});
+        return;
+      }
+      window.imchat.action(name,data||{},done);
+    }catch(e){
+      done({success:false,errMsg:'调用失败:'+e.message});
+    }
+  }
+
+  function parseResult(res){
+    if(!res){return null;}
+    if(!res.success){return null;}
+    var data=res.resultData;
+    if(data===undefined||data===null||data===''){return null;}
+    if(typeof data==='string'){
+      try{return JSON.parse(data);}catch(e){return null;}
+    }
+    return data;
+  }
+
+  function toNum(v){
+    var n=parseFloat(v);
+    return isNaN(n)?0:n;
+  }
+
+  function smooth(oldV,newV){
+    return oldV?oldV*0.75+newV*0.25:newV;
+  }
+
+  function renderStatus(frame){
+    var text='';
+    if(lastError){
+      text='收图中... '+lastError;
+    }else{
+      text='延迟 '+Math.round(netAvg)+'ms | 服 '+Math.round(serverAvg)+'ms | '+
+        (frame?frame.width+'x'+frame.height+' '+(frame.bytes/1024).toFixed(0)+'KB':'')+
+        ' | 缩放 '+zoomScale.toFixed(1)+'x';
+    }
+    statusEl.textContent=text;
+  }
+
+  function showError(msg){
+    lastError=msg||'操作失败';
+    statusEl.textContent=lastError;
+  }
+
+  function fillRegionFromFrame(frame){
+    if(regionFilled||userEditedRegion){return;}
+    regionFilled=true;
+    if(!toNum(rw.value)||toNum(rw.value)<(frame.width||0)){
+      rw.value=frame.width||1280;
+    }
+    if(!toNum(rh.value)||toNum(rh.value)<(frame.height||0)){
+      rh.value=frame.height||720;
+    }
+  }
+
+  function updateRegionFromState(state){
+    if(!state||userEditedRegion){return;}
+    if(state.hasRegion&&state.region){
+      rx.value=state.region.x;
+      ry.value=state.region.y;
+      rw.value=state.region.width;
+      rh.value=state.region.height;
+      regionFilled=true;
+    }
+  }
+
+  function applyTransform(){
+    img.style.transformOrigin='center center';
+    img.style.transform='translate('+panX+'px,'+panY+'px) scale('+zoomScale+')';
+    if(zoomScale>1.001){
+      panHandle.style.display='block';
+    }else{
+      panHandle.style.display='none';
+    }
+  }
+
+  function applyZoom(scale){
+    zoomScale=Math.max(minZoom,Math.min(maxZoom,scale));
+    if(zoomScale<=1.001){
+      panX=0;
+      panY=0;
+    }
+    applyTransform();
+  }
+
+  function beginPan(clientX,clientY){
+    if(zoomScale<=1.001){return;}
+    isPanning=true;
+    panMoved=false;
+    panStartX=clientX;
+    panStartY=clientY;
+    startPanX=panX;
+    startPanY=panY;
+    panHandle.className='active';
+    if(isDown){isDown=false;}
+  }
+
+  function endPan(){
+    isPanning=false;
+    panMoved=false;
+    panHandle.className='';
+  }
+
+  function touchDistance(t0,t1){
+    var dx=t0.clientX-t1.clientX;
+    var dy=t0.clientY-t1.clientY;
+    return Math.sqrt(dx*dx+dy*dy);
+  }
+
+  function scheduleNext(delay){
+    window.setTimeout(refreshScreen,delay||0);
+  }
+
+  function refreshScreen(){
+    if(inflight){return;}
+    if(document.hidden){
+      scheduleNext(500);
+      return;
+    }
+    inflight=true;
+    var started=now();
+    callAction('screenshot',{quality:parseInt(rq.value,10)||50},function(res){
+      inflight=false;
+      if(res&&res.success){
+        var frame=parseResult(res);
+        if(frame&&frame.b64){
+          var srcAt=now();
+          img.onload=function(){
+            var done=now();
+            if(!initialLoaded){
+              initialLoaded=true;
+              loadingEl.style.display='none';
+              img.className='';
+            }
+            var networkMs=Math.max(0,(srcAt-started)-(frame.serverMs||0));
+            netAvg=smooth(netAvg,networkMs);
+            serverAvg=smooth(serverAvg,frame.serverMs||0);
+            if(lastFrameAt>0){
+              var fps=1000/Math.max(1,done-lastFrameAt);
+              fpsAvg=smooth(fpsAvg,fps);
+            }
+            lastFrameAt=done;
+            lastError='';
+            fillRegionFromFrame(frame);
+            renderStatus(frame);
+            pollDelay=0;
+            //当前帧显示完成后继续收下一帧
+            scheduleNext(pollDelay);
+          };
+          img.onerror=function(){
+            lastError='图片解码失败';
+            renderStatus(null);
+            pollDelay=300;
+            scheduleNext(pollDelay);
+          };
+          img.src='data:image/jpeg;base64,'+frame.b64;
+          return;
+        }
+        lastError='截图数据无效';
+        showError(lastError);
+        pollDelay=500;
+      }else{
+        failCount++;
+        lastError=(res&&res.errMsg)?res.errMsg:'收图失败';
+        showError(lastError);
+        pollDelay=failCount>=5?1500:400;
+      }
+      scheduleNext(pollDelay);
+    });
+  }
+
+  function norm(e){
+    var r=img.getBoundingClientRect(),
+        cx=e.touches?e.touches[0].clientX:e.clientX,
+        cy=e.touches?e.touches[0].clientY:e.clientY;
+    if(r.width<=0||r.height<=0){return null;}
+    return{
+      x:Math.max(0,Math.min(1,(cx-r.left)/r.width)),
+      y:Math.max(0,Math.min(1,(cy-r.top)/r.height))
+    };
+  }
+
+  function normEnd(e){
+    var r=img.getBoundingClientRect(),t=e.changedTouches?e.changedTouches[0]:e;
+    if(r.width<=0||r.height<=0){return null;}
+    return{
+      x:Math.max(0,Math.min(1,(t.clientX-r.left)/r.width)),
+      y:Math.max(0,Math.min(1,(t.clientY-r.top)/r.height))
+    };
+  }
+
+  function sendMouse(action,pos){
+    if(!pos){return;}
+    callAction(action,pos,function(res){
+      if(!res||!res.success){
+        lastError=(res&&res.errMsg)?res.errMsg:'鼠标操作失败';
+        statusEl.textContent=lastError;
+      }
+    });
+  }
+
+  function sendMove(pos){
+    if(!pos){return;}
+    if(moving){
+      pendingMove=pos;
+      return;
+    }
+    moving=true;
+    callAction('mousemove',pos,function(){
+      moving=false;
+      if(pendingMove){
+        var p=pendingMove;
+        pendingMove=null;
+        sendMove(p);
+      }
+    });
+  }
+
+  img.addEventListener('mousedown',function(e){
+    if(e.button!==0){return;}
+    e.preventDefault();
+    isDown=true;
+    sendMouse('mousedown',norm(e));
+  });
+  window.addEventListener('mousemove',function(e){
+    if(!isDown){return;}
+    sendMove(norm(e));
+  });
+  window.addEventListener('mouseup',function(e){
+    if(!isDown){return;}
+    isDown=false;
+    sendMouse('mouseup',norm(e));
+  });
+
+  on(img,'touchstart',function(e){
+    if(e.touches&&e.touches.length===2){
+      e.preventDefault();
+      isPinching=true;
+      endPan();
+      pinchStartDist=touchDistance(e.touches[0],e.touches[1]);
+      pinchStartScale=zoomScale;
+      if(isDown){isDown=false;}
+      return;
+    }
+    e.preventDefault();
+    if(isPinching||isPanning){return;}
+    isDown=true;
+    sendMouse('mousedown',norm(e));
+  });
+
+  on(panHandle,'touchstart',function(e){
+    if(!e.touches||e.touches.length!==1){return;}
+    e.preventDefault();
+    e.stopPropagation();
+    isPinching=false;
+    beginPan(e.touches[0].clientX,e.touches[0].clientY);
+  });
+
+  on(window,'touchmove',function(e){
+    if(isPinching){
+      if(e.touches&&e.touches.length===2){
+        e.preventDefault();
+        var d=touchDistance(e.touches[0],e.touches[1]);
+        if(pinchStartDist>0){
+          applyZoom(pinchStartScale*(d/pinchStartDist));
+        }
+      }
+      return;
+    }
+    if(isPanning){
+      if(e.touches&&e.touches.length===1){
+        e.preventDefault();
+        var moveX=e.touches[0].clientX-panStartX;
+        var moveY=e.touches[0].clientY-panStartY;
+        if(!panMoved&&(Math.abs(moveX)>tapMaxMove||Math.abs(moveY)>tapMaxMove)){
+          panMoved=true;
+        }
+        panX=startPanX+moveX;
+        panY=startPanY+moveY;
+        applyTransform();
+      }
+      return;
+    }
+    if(!isDown){return;}
+    e.preventDefault();
+    sendMove(norm(e));
+  });
+
+  on(window,'touchend',function(e){
+    if(isPinching){
+      e.preventDefault();
+      if(!e.touches||e.touches.length<2){
+        isPinching=false;
+        pinchStartDist=0;
+      }
+      return;
+    }
+    if(isPanning){
+      e.preventDefault();
+      if(!e.touches||e.touches.length===0){
+        endPan();
+      }
+      return;
+    }
+    if(!isDown){return;}
+    e.preventDefault();
+    isDown=false;
+    sendMouse('mouseup',normEnd(e));
+  });
+
+  on(window,'touchcancel',function(e){
+    if(isPinching){
+      e.preventDefault();
+      isPinching=false;
+      pinchStartDist=0;
+      return;
+    }
+    if(isPanning){
+      e.preventDefault();
+      endPan();
+      return;
+    }
+    if(!isDown){return;}
+    e.preventDefault();
+    isDown=false;
+    sendMouse('mouseup',normEnd(e));
+  });
+
+  document.getElementById('btnTab').addEventListener('click',function(){
+    callAction('nexttab',{},function(res){
+      if(res&&res.success){
+        setMsg('切换Tab成功');
+      }else{
+        var err=(res&&res.errMsg)?res.errMsg:'切换Tab失败';
+        setMsg(err);
+        showError(err);
+      }
+    });
+  });
+
+  document.getElementById('btnPanel').addEventListener('click',function(){
+    if(panel.className==='open'){
+      panel.className='';
+    }else{
+      panel.className='open';
+    }
+  });
+
+  var regionInputs=[rx,ry,rw,rh,rq];
+  for(var i=0;i<regionInputs.length;i++){
+    regionInputs[i].addEventListener('input',function(){
+      userEditedRegion=true;
+    });
+  }
+
+  document.getElementById('btnApplyRegion').addEventListener('click',function(){
+    var data={
+      x:parseInt(rx.value,10)||0,
+      y:parseInt(ry.value,10)||0,
+      width:parseInt(rw.value,10)||0,
+      height:parseInt(rh.value,10)||0,
+      quality:parseInt(rq.value,10)||50
+    };
+    if(data.width<=0||data.height<=0){
+      setMsg('截图宽高必须大于0');
+      return;
+    }
+    userEditedRegion=true;
+    callAction('setregion',data,function(res){
+      if(res&&res.success){
+        regionFilled=true;
+        setMsg('截图区域已应用');
+        scheduleNext(0);
+      }else{
+        setMsg((res&&res.errMsg)?res.errMsg:'应用失败');
+      }
+    });
+  });
+
+  document.getElementById('btnInvoke').addEventListener('click',function(){
+    var caseId=parseInt(cmdCaseId.value,10)||0;
+    var paramsText=(cmdParams.value||'').replace(/^\s+|\s+$/g,'');
+    if(caseId<=0){
+      setMsg('请输入有效的CaseId');
+      return;
+    }
+    if(paramsText){
+      try{JSON.parse(paramsText);}catch(ex){
+        setMsg('参数必须是JSON对象，例如 {"key":"value"}');
+        return;
+      }
+    }
+    callAction('invokeapi',{caseId:caseId,parameters:paramsText},function(res){
+      if(!res||!res.success){
+        setMsg((res&&res.errMsg)?res.errMsg:'提交执行失败');
+        return;
+      }
+      var result=parseResult(res);
+      if(result){
+        setMsg((result.message||'')+'，TaskId='+((result.taskId||0)+'')+'，code='+(result.code||0));
+      }else{
+        setMsg('已提交');
+      }
+    });
+  });
+
+  document.addEventListener('visibilitychange',function(){
+    if(!document.hidden){
+      scheduleNext(0);
+    }
+  });
+
+  window.addEventListener('resize',function(){
+    applyTransform();
+  });
+
+  //初始化：先获取当前配置的截图区域，再开始收图(串行调用，避免桥接并发丢回调)
+  callAction('state',{},function(res){
+    var state=parseResult(res);
+    if(state){
+      updateRegionFromState(state);
+    }
+    refreshScreen();
+  },1500);
+})();
+</script>
+</body>
+</html>

@@ -111,6 +111,16 @@ namespace AutoTest.UI
                 Biz.SimulateServer.SimulateServerManager.StartServer(int.Parse(simulateServerPort));
             }
 
+            //IMChat订阅服务(远程操控)：连接IMChat的ESB并注册服务号，供APP添加好友后打开远程控制页面
+            try
+            {
+                Biz.IMChatService.AutoTestRemoteServiceManager.Start();
+            }
+            catch (Exception ex)
+            {
+                LJC.FrameWorkV3.LogManager.LogHelper.Instance.Error("启动AutoTest远程控制订阅服务失败", ex);
+            }
+
             //处理未捕获的异常
             AppDomain.CurrentDomain.UnhandledException += CurrentDomain_UnhandledException;
             Application.ThreadException += Application_ThreadException;
@@ -125,6 +135,14 @@ namespace AutoTest.UI
             if (!string.IsNullOrWhiteSpace(simulateServerPort))
             {
                 Biz.SimulateServer.SimulateServerManager.Stop();
+            }
+
+            try
+            {
+                Biz.IMChatService.AutoTestRemoteServiceManager.Stop();
+            }
+            catch
+            {
             }
         }
 

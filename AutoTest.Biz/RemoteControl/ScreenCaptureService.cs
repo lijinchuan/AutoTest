@@ -46,6 +46,20 @@ namespace AutoTest.Biz.RemoteControl
         public Rectangle CaptureRegion { get; private set; } = Rectangle.Empty;
 
         /// <summary>
+        /// 当前配置的截图区域（相对主窗口坐标），未配置时为空
+        /// </summary>
+        public Rectangle ConfiguredRegion
+        {
+            get
+            {
+                lock (_captureLock)
+                {
+                    return _windowRelativeRegion ?? Rectangle.Empty;
+                }
+            }
+        }
+
+        /// <summary>
         /// 当前捕获使用的主窗口句柄
         /// </summary>
         public IntPtr CurrentWindowHandle { get; private set; } = IntPtr.Zero;
@@ -84,6 +98,31 @@ namespace AutoTest.Biz.RemoteControl
         public byte[] CaptureJpegBytes()
         {
             return CaptureJpegFrame().Bytes;
+        }
+
+        /// <summary>
+        /// 截取主窗口并返回JPEG，quality不为空时本帧使用指定压缩质量(不改变全局JpegQuality)
+        /// </summary>
+        public CaptureFrameResult CaptureJpegFrame(long? quality)
+        {
+            lock (_captureLock)
+            {
+                if (!quality.HasValue)
+                {
+                    return CaptureJpegFrameCore();
+                }
+
+                var oldQuality = JpegQuality;
+                JpegQuality = Math.Max(1, Math.Min(100, quality.Value));
+                try
+                {
+                    return CaptureJpegFrameCore();
+                }
+                finally
+                {
+                    JpegQuality = oldQuality;
+                }
+            }
         }
 
         public bool SwitchToNextTab()
