@@ -43,6 +43,14 @@ namespace AutoTest.UI
             }
             catch { }
 
+            // 历史数据保留期清理：打开界面之前同步执行一次，SQLite 下此时可以安全 VACUUM 收缩数据库文件；
+            // 运行期间还会每隔几小时在后台再清理一次
+            try
+            {
+                AutoTest.Data.DataRetention.RunOnStartup();
+            }
+            catch { }
+
             // 影子目录：读开关配置；启用时在后台按当前数据全量重建，不阻塞启动
             AutoTest.Data.ShadowWorkspace.LoadConfig();
             AutoTest.Data.ShadowWorkspace.RebuildInBackground();

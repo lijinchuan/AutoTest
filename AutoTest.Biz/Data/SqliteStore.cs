@@ -42,6 +42,11 @@ namespace AutoTest.Data
             { nameof(AutoTest.Domain.Entity.APITaskResult), new[] { "TaskId", "Id" } }
         };
 
+        public string FilePath
+        {
+            get { return _file; }
+        }
+
         public SqliteStore(string file)
         {
             _file = Path.GetFullPath(file);
@@ -690,6 +695,166 @@ namespace AutoTest.Data
 
         public void Init()
         {
+        }
+
+        /// <summary>
+        /// 删除指定表中日期列早于 cutoff 的行，用于历史数据保留期清理。
+        /// 使用独立连接（避免和主连接并发使用同一 SQLiteConnection），按 Id 分块删除，
+        /// 每块独立提交，避免一次删除锁库太久；某些块出错（例如数据库有损坏页）时跳过继续，
+        /// 通过 onChunkError 回调上报。返回成功删除的行数。
+        /// </summary>
+        public int DeleteOlderThan(string tableName, string dateColumn, DateTime cutoff, int chunkSize = 20000, Action<Exception> onChunkError = null)
+        {
+            if (!IsSafeIdentifier(tableName))
+            {
+                throw new ArgumentException("非法表名:" + tableName, nameof(tableName));
+            }
+            if (!IsSafeIdentifier(dateColumn))
+            {
+                throw new ArgumentException("非法列名:" + dateColumn, nameof(dateColumn));
+            }
+            if (chunkSize <= 0)
+            {
+                chunkSize = 20000;
+            }
+
+            var cutoffText = cutoff.ToString("o");
+
+            using (var conn = CreateSqliteConnection(_file))
+            {
+                conn.Open();
+                TryExec(conn, "PRAGMA busy_timeout=30000;");
+
+                long maxId;
+                using (var cmd = conn.CreateCommand())
+                {
+                    cmd.CommandTimeout = 120;
+                    cmd.CommandText = $"SELECT COALESCE(MAX(Id),0) FROM [{tableName}];";
+                    maxId = Convert.ToInt64(cmd.ExecuteScalar());
+                }
+
+                if (maxId <= 0)
+                {
+                    return 0;
+                }
+
+                int total = 0;
+                int chunkIndex = 0;
+                for (long lo = 1; lo <= maxId; lo += chunkSize)
+                {
+                    long hi = lo + chunkSize - 1;
+                    try
+                    {
+                        using (var cmd = conn.CreateCommand())
+                        {
+                            cmd.CommandTimeout = 120;
+                            cmd.CommandText = $"DELETE FROM [{tableName}] WHERE Id >= @lo AND Id <= @hi AND [{dateColumn}] < @cutoff;";
+                            var plo = cmd.CreateParameter(); plo.ParameterName = "@lo"; plo.Value = lo; cmd.Parameters.Add(plo);
+                            var phi = cmd.CreateParameter(); phi.ParameterName = "@hi"; phi.Value = hi; cmd.Parameters.Add(phi);
+                            var pcut = cmd.CreateParameter(); pcut.ParameterName = "@cutoff"; pcut.Value = cutoffText; cmd.Parameters.Add(pcut);
+                            total += cmd.ExecuteNonQuery();
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        if (onChunkError != null)
+                        {
+                            onChunkError(ex);
+                        }
+                    }
+
+                    chunkIndex++;
+                    if (chunkIndex % 5 == 0)
+                    {
+                        TryCheckpoint(conn, "PASSIVE");
+                    }
+                }
+
+                TryCheckpoint(conn, "PASSIVE");
+                return total;
+            }
+        }
+
+        /// <summary>
+        /// 数据库文件里可复用的空闲页字节数（删除数据后不会自动缩小文件，需要 VACUUM）
+        /// </summary>
+        public long GetFreeBytes(out long totalBytes)
+        {
+            using (var conn = CreateSqliteConnection(_file))
+            {
+                conn.Open();
+                var pageSize = Convert.ToInt64(Scalar(conn, "PRAGMA page_size;"));
+                var pageCount = Convert.ToInt64(Scalar(conn, "PRAGMA page_count;"));
+                var freeCount = Convert.ToInt64(Scalar(conn, "PRAGMA freelist_count;"));
+                totalBytes = pageSize * pageCount;
+                return pageSize * freeCount;
+            }
+        }
+
+        /// <summary>
+        /// 重建数据库文件，回收删除行后留下的空闲空间。耗时且需要独占访问，
+        /// 只能在启动早期（界面打开前）调用。
+        /// </summary>
+        public void Vacuum()
+        {
+            using (var conn = CreateSqliteConnection(_file))
+            {
+                conn.Open();
+                TryExec(conn, "PRAGMA busy_timeout=30000;");
+                using (var cmd = conn.CreateCommand())
+                {
+                    cmd.CommandTimeout = 0;
+                    cmd.CommandText = "VACUUM;";
+                    cmd.ExecuteNonQuery();
+                }
+                TryCheckpoint(conn, "TRUNCATE");
+            }
+        }
+
+        private static bool IsSafeIdentifier(string name)
+        {
+            if (string.IsNullOrEmpty(name))
+            {
+                return false;
+            }
+            foreach (var c in name)
+            {
+                if (!(char.IsLetterOrDigit(c) || c == '_'))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private static object Scalar(IDbConnection conn, string sql)
+        {
+            using (var cmd = conn.CreateCommand())
+            {
+                cmd.CommandTimeout = 120;
+                cmd.CommandText = sql;
+                return cmd.ExecuteScalar();
+            }
+        }
+
+        private static void TryExec(IDbConnection conn, string sql)
+        {
+            try
+            {
+                using (var cmd = conn.CreateCommand())
+                {
+                    cmd.CommandText = sql;
+                    cmd.ExecuteNonQuery();
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        private static void TryCheckpoint(IDbConnection conn, string mode)
+        {
+            TryExec(conn, $"PRAGMA wal_checkpoint({mode});");
         }
 
         private static bool TryCompare(object left, object right, out int result)

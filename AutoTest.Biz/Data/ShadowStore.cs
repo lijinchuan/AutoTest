@@ -16,6 +16,14 @@ namespace AutoTest.Data
     {
         private readonly IDataStore _inner;
 
+        /// <summary>
+        /// 内层真实 store。历史数据清理等需要按存储实现走优化路径时使用。
+        /// </summary>
+        public IDataStore Inner
+        {
+            get { return _inner; }
+        }
+
         public ShadowStore(IDataStore inner)
         {
             if (inner == null)

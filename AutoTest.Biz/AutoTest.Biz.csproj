@@ -59,6 +59,7 @@
     <Compile Include="CounterBiz.cs" />
     <Compile Include="CronHelper.cs" />
     <Compile Include="Data\BigEntityStore.cs" />
+    <Compile Include="Data\DataRetention.cs" />
     <Compile Include="Data\DataStoreSwitcher.cs" />
     <Compile Include="Data\IDataStore.cs" />
     <Compile Include="Data\SqliteStore.cs" />
