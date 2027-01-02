@@ -12,6 +12,7 @@ namespace AutoTest.Data
     {
         private readonly string _file;
         private readonly IDbConnection _conn;
+        private readonly object _sync = new object();
 
         private static readonly Dictionary<string, string[]> CanonicalFields = new Dictionary<string, string[]>
         {
@@ -54,6 +55,8 @@ namespace AutoTest.Data
 
             _conn = CreateSqliteConnection(_file);
             _conn.Open();
+            // 多连接（定时清理/后台任务）同时写时，主连接等锁而不是立即报 database is locked
+            TryExec(_conn, "PRAGMA busy_timeout=30000;");
 
             if (needCreate)
             {
@@ -66,105 +69,111 @@ namespace AutoTest.Data
 
         public IEnumerable<T> Scan<T>(string tableName, string indexName, object[] endKeys, object[] startKeys, int pageIndex, int pageSize, ref long total) where T : class, new()
         {
-            // basic implementation: translate canonical fields into WHERE between startKeys and endKeys
-            if (!CanonicalFields.TryGetValue(tableName, out var fields) || fields.Length == 0)
+            lock (_sync)
             {
-                total = 0;
-                return Enumerable.Empty<T>();
-            }
-
-            var usedFields = fields.Take(Math.Max(startKeys?.Length ?? 0, endKeys?.Length ?? 0)).ToArray();
-            var whereParts = new List<string>();
-            using (var cmd = _conn.CreateCommand())
-            {
-                // build range conditions, tolerate reversed start/end input
-                for (int i = 0; i < usedFields.Length; i++)
+                // basic implementation: translate canonical fields into WHERE between startKeys and endKeys
+                if (!CanonicalFields.TryGetValue(tableName, out var fields) || fields.Length == 0)
                 {
-                    var fname = usedFields[i];
-
-                    var hasStart = startKeys != null && i < startKeys.Length;
-                    var hasEnd = endKeys != null && i < endKeys.Length;
-                    var startVal = hasStart ? startKeys[i] : null;
-                    var endVal = hasEnd ? endKeys[i] : null;
-
-                    if (hasStart && hasEnd && startVal != null && endVal != null)
-                    {
-                        object minVal = startVal;
-                        object maxVal = endVal;
-                        if (TryCompare(startVal, endVal, out var cmp) && cmp > 0)
-                        {
-                            minVal = endVal;
-                            maxVal = startVal;
-                        }
-
-                        whereParts.Add($"[{fname}] >= @s{i}");
-                        var ps = cmd.CreateParameter(); ps.ParameterName = $"@s{i}"; ps.Value = minVal ?? DBNull.Value; cmd.Parameters.Add(ps);
-
-                        whereParts.Add($"[{fname}] <= @e{i}");
-                        var pe = cmd.CreateParameter(); pe.ParameterName = $"@e{i}"; pe.Value = maxVal ?? DBNull.Value; cmd.Parameters.Add(pe);
-                    }
-                    else
-                    {
-                        if (hasStart)
-                        {
-                            whereParts.Add($"[{fname}] >= @s{i}");
-                            var ps = cmd.CreateParameter(); ps.ParameterName = $"@s{i}"; ps.Value = startVal ?? DBNull.Value; cmd.Parameters.Add(ps);
-                        }
-                        if (hasEnd)
-                        {
-                            whereParts.Add($"[{fname}] <= @e{i}");
-                            var pe = cmd.CreateParameter(); pe.ParameterName = $"@e{i}"; pe.Value = endVal ?? DBNull.Value; cmd.Parameters.Add(pe);
-                        }
-                    }
+                    total = 0;
+                    return Enumerable.Empty<T>();
                 }
 
-                var colsType = ResolveEntityType(tableName);
-                var props = (colsType ?? typeof(T)).GetProperties(BindingFlags.Public | BindingFlags.Instance).Where(p => p.CanWrite).ToArray();
-                var cols = string.Join(",", props.Select(prop => $"[{prop.Name}]"));
-
-                var whereClause = whereParts.Count > 0 ? "WHERE " + string.Join(" AND ", whereParts) : string.Empty;
-
-                // get total
-                cmd.CommandText = $"SELECT COUNT(1) FROM [{tableName}] {whereClause};";
-                var o = cmd.ExecuteScalar();
-                total = Convert.ToInt64(o);
-
-                // select paged
-                var pidx = Math.Max(1, pageIndex);
-                var offset = (pidx - 1) * pageSize;
-                cmd.CommandText = $"SELECT {cols} FROM [{tableName}] {whereClause} ORDER BY Id DESC LIMIT @limit OFFSET @offset;";
-                var pl = cmd.CreateParameter(); pl.ParameterName = "@limit"; pl.Value = pageSize; cmd.Parameters.Add(pl);
-                var po = cmd.CreateParameter(); po.ParameterName = "@offset"; po.Value = offset; cmd.Parameters.Add(po);
-
-                using (var rdr = cmd.ExecuteReader())
+                var usedFields = fields.Take(Math.Max(startKeys?.Length ?? 0, endKeys?.Length ?? 0)).ToArray();
+                var whereParts = new List<string>();
+                using (var cmd = _conn.CreateCommand())
                 {
-                    var list = new List<T>();
-                    while (rdr.Read())
+                    // build range conditions, tolerate reversed start/end input
+                    for (int i = 0; i < usedFields.Length; i++)
                     {
-                        var inst = Activator.CreateInstance(colsType ?? typeof(T));
-                        foreach (var prop in props)
+                        var fname = usedFields[i];
+
+                        var hasStart = startKeys != null && i < startKeys.Length;
+                        var hasEnd = endKeys != null && i < endKeys.Length;
+                        var startVal = hasStart ? startKeys[i] : null;
+                        var endVal = hasEnd ? endKeys[i] : null;
+
+                        if (hasStart && hasEnd && startVal != null && endVal != null)
                         {
-                            int ord = -1;
-                            try { ord = rdr.GetOrdinal(prop.Name); } catch { ord = -1; }
-                            if (ord < 0) continue;
-                            if (rdr.IsDBNull(ord)) continue;
-                            var val = rdr.GetValue(ord);
-                            SetPropertyValue(prop, inst, val);
+                            object minVal = startVal;
+                            object maxVal = endVal;
+                            if (TryCompare(startVal, endVal, out var cmp) && cmp > 0)
+                            {
+                                minVal = endVal;
+                                maxVal = startVal;
+                            }
+
+                            whereParts.Add($"[{fname}] >= @s{i}");
+                            var ps = cmd.CreateParameter(); ps.ParameterName = $"@s{i}"; ps.Value = minVal ?? DBNull.Value; cmd.Parameters.Add(ps);
+
+                            whereParts.Add($"[{fname}] <= @e{i}");
+                            var pe = cmd.CreateParameter(); pe.ParameterName = $"@e{i}"; pe.Value = maxVal ?? DBNull.Value; cmd.Parameters.Add(pe);
                         }
-                        list.Add((T)inst);
+                        else
+                        {
+                            if (hasStart)
+                            {
+                                whereParts.Add($"[{fname}] >= @s{i}");
+                                var ps = cmd.CreateParameter(); ps.ParameterName = $"@s{i}"; ps.Value = startVal ?? DBNull.Value; cmd.Parameters.Add(ps);
+                            }
+                            if (hasEnd)
+                            {
+                                whereParts.Add($"[{fname}] <= @e{i}");
+                                var pe = cmd.CreateParameter(); pe.ParameterName = $"@e{i}"; pe.Value = endVal ?? DBNull.Value; cmd.Parameters.Add(pe);
+                            }
+                        }
                     }
-                    return list;
+
+                    var colsType = ResolveEntityType(tableName);
+                    var props = (colsType ?? typeof(T)).GetProperties(BindingFlags.Public | BindingFlags.Instance).Where(p => p.CanWrite).ToArray();
+                    var cols = string.Join(",", props.Select(prop => $"[{prop.Name}]"));
+
+                    var whereClause = whereParts.Count > 0 ? "WHERE " + string.Join(" AND ", whereParts) : string.Empty;
+
+                    // get total
+                    cmd.CommandText = $"SELECT COUNT(1) FROM [{tableName}] {whereClause};";
+                    var o = cmd.ExecuteScalar();
+                    total = Convert.ToInt64(o);
+
+                    // select paged
+                    var pidx = Math.Max(1, pageIndex);
+                    var offset = (pidx - 1) * pageSize;
+                    cmd.CommandText = $"SELECT {cols} FROM [{tableName}] {whereClause} ORDER BY Id DESC LIMIT @limit OFFSET @offset;";
+                    var pl = cmd.CreateParameter(); pl.ParameterName = "@limit"; pl.Value = pageSize; cmd.Parameters.Add(pl);
+                    var po = cmd.CreateParameter(); po.ParameterName = "@offset"; po.Value = offset; cmd.Parameters.Add(po);
+
+                    using (var rdr = cmd.ExecuteReader())
+                    {
+                        var list = new List<T>();
+                        while (rdr.Read())
+                        {
+                            var inst = Activator.CreateInstance(colsType ?? typeof(T));
+                            foreach (var prop in props)
+                            {
+                                int ord = -1;
+                                try { ord = rdr.GetOrdinal(prop.Name); } catch { ord = -1; }
+                                if (ord < 0) continue;
+                                if (rdr.IsDBNull(ord)) continue;
+                                var val = rdr.GetValue(ord);
+                                SetPropertyValue(prop, inst, val);
+                            }
+                            list.Add((T)inst);
+                        }
+                        return list;
+                    }
                 }
             }
         }
 
         public void Delete<T>(string tableName, int id) where T : class, new()
         {
-            using (var cmd = _conn.CreateCommand())
+            lock (_sync)
             {
-                cmd.CommandText = $"DELETE FROM [{tableName}] WHERE Id=@id;";
-                var pid = cmd.CreateParameter(); pid.ParameterName = "@id"; pid.Value = id; cmd.Parameters.Add(pid);
-                cmd.ExecuteNonQuery();
+                using (var cmd = _conn.CreateCommand())
+                {
+                    cmd.CommandText = $"DELETE FROM [{tableName}] WHERE Id=@id;";
+                    var pid = cmd.CreateParameter(); pid.ParameterName = "@id"; pid.Value = id; cmd.Parameters.Add(pid);
+                    cmd.ExecuteNonQuery();
+                }
             }
         }
 
@@ -241,8 +250,11 @@ namespace AutoTest.Data
 
         public void Dispose()
         {
-            try { _conn?.Close(); } catch { }
-            try { _conn?.Dispose(); } catch { }
+            lock (_sync)
+            {
+                try { _conn?.Close(); } catch { }
+                try { _conn?.Dispose(); } catch { }
+            }
         }
 
         private static string ToKeyString(object o)
@@ -308,28 +320,31 @@ namespace AutoTest.Data
 
         public T FindById<T>(string tableName, int id) where T : class, new()
         {
-            var type = ResolveEntityType(tableName) ?? typeof(T);
-            var props = type.GetProperties(BindingFlags.Public | BindingFlags.Instance).Where(prop => prop.CanWrite).ToArray();
-            using (var cmd = _conn.CreateCommand())
+            lock (_sync)
             {
-                var cols = string.Join(",", props.Select(prop => $"[{prop.Name}]"));
-
-                cmd.CommandText = $"SELECT {cols} FROM [{tableName}] WHERE Id=@id LIMIT 1;";
-                var p = cmd.CreateParameter(); p.ParameterName = "@id"; p.Value = id; cmd.Parameters.Add(p);
-                using (var rdr = cmd.ExecuteReader())
+                var type = ResolveEntityType(tableName) ?? typeof(T);
+                var props = type.GetProperties(BindingFlags.Public | BindingFlags.Instance).Where(prop => prop.CanWrite).ToArray();
+                using (var cmd = _conn.CreateCommand())
                 {
-                    if (!rdr.Read()) return null;
-                    var inst = Activator.CreateInstance(type);
-                    foreach (var prop in props)
+                    var cols = string.Join(",", props.Select(prop => $"[{prop.Name}]"));
+
+                    cmd.CommandText = $"SELECT {cols} FROM [{tableName}] WHERE Id=@id LIMIT 1;";
+                    var p = cmd.CreateParameter(); p.ParameterName = "@id"; p.Value = id; cmd.Parameters.Add(p);
+                    using (var rdr = cmd.ExecuteReader())
                     {
-                        int ord = -1;
-                        try { ord = rdr.GetOrdinal(prop.Name); } catch { ord = -1; }
-                        if (ord < 0) continue;
-                        if (rdr.IsDBNull(ord)) continue;
-                        var val = rdr.GetValue(ord);
-                        SetPropertyValue(prop, inst, val);
+                        if (!rdr.Read()) return null;
+                        var inst = Activator.CreateInstance(type);
+                        foreach (var prop in props)
+                        {
+                            int ord = -1;
+                            try { ord = rdr.GetOrdinal(prop.Name); } catch { ord = -1; }
+                            if (ord < 0) continue;
+                            if (rdr.IsDBNull(ord)) continue;
+                            var val = rdr.GetValue(ord);
+                            SetPropertyValue(prop, inst, val);
+                        }
+                        return inst as T;
                     }
-                    return inst as T;
                 }
             }
         }
@@ -341,47 +356,50 @@ namespace AutoTest.Data
 
         public IEnumerable<T> Find<T>(string tableName, string indexName, object[] keys) where T : class, new()
         {
-            if (!CanonicalFields.TryGetValue(tableName, out var fields) || fields.Length == 0)
+            lock (_sync)
             {
-                return Enumerable.Empty<T>();
-            }
-
-            var safeKeys = keys ?? new object[0];
-            var usedFields = fields.Take(safeKeys.Length).ToArray();
-            var whereParts = new List<string>();
-            using (var cmd = _conn.CreateCommand())
-            {
-                for (int i = 0; i < usedFields.Length; i++)
+                if (!CanonicalFields.TryGetValue(tableName, out var fields) || fields.Length == 0)
                 {
-                    var fname = usedFields[i];
-                    whereParts.Add($"[{fname}] = @p{i}");
-                    var par = cmd.CreateParameter(); par.ParameterName = $"@p{i}"; par.Value = safeKeys[i] ?? DBNull.Value; cmd.Parameters.Add(par);
+                    return Enumerable.Empty<T>();
                 }
 
-                var colsType = ResolveEntityType(tableName);
-                var props = (colsType ?? typeof(T)).GetProperties(BindingFlags.Public | BindingFlags.Instance).Where(p => p.CanWrite).ToArray();
-                var cols = string.Join(",", props.Select(prop => $"[{prop.Name}]"));
-                var whereClause = whereParts.Count > 0 ? " WHERE " + string.Join(" AND ", whereParts) : string.Empty;
-                cmd.CommandText = $"SELECT {cols} FROM [{tableName}]{whereClause};";
-
-                using (var rdr = cmd.ExecuteReader())
+                var safeKeys = keys ?? new object[0];
+                var usedFields = fields.Take(safeKeys.Length).ToArray();
+                var whereParts = new List<string>();
+                using (var cmd = _conn.CreateCommand())
                 {
-                    var list = new List<T>();
-                    while (rdr.Read())
+                    for (int i = 0; i < usedFields.Length; i++)
                     {
-                        var inst = Activator.CreateInstance(colsType ?? typeof(T));
-                        foreach (var prop in props)
-                        {
-                            int ord = -1;
-                            try { ord = rdr.GetOrdinal(prop.Name); } catch { ord = -1; }
-                            if (ord < 0) continue;
-                            if (rdr.IsDBNull(ord)) continue;
-                            var val = rdr.GetValue(ord);
-                            SetPropertyValue(prop, inst, val);
-                        }
-                        list.Add((T)inst);
+                        var fname = usedFields[i];
+                        whereParts.Add($"[{fname}] = @p{i}");
+                        var par = cmd.CreateParameter(); par.ParameterName = $"@p{i}"; par.Value = safeKeys[i] ?? DBNull.Value; cmd.Parameters.Add(par);
                     }
-                    return list;
+
+                    var colsType = ResolveEntityType(tableName);
+                    var props = (colsType ?? typeof(T)).GetProperties(BindingFlags.Public | BindingFlags.Instance).Where(p => p.CanWrite).ToArray();
+                    var cols = string.Join(",", props.Select(prop => $"[{prop.Name}]"));
+                    var whereClause = whereParts.Count > 0 ? " WHERE " + string.Join(" AND ", whereParts) : string.Empty;
+                    cmd.CommandText = $"SELECT {cols} FROM [{tableName}]{whereClause};";
+
+                    using (var rdr = cmd.ExecuteReader())
+                    {
+                        var list = new List<T>();
+                        while (rdr.Read())
+                        {
+                            var inst = Activator.CreateInstance(colsType ?? typeof(T));
+                            foreach (var prop in props)
+                            {
+                                int ord = -1;
+                                try { ord = rdr.GetOrdinal(prop.Name); } catch { ord = -1; }
+                                if (ord < 0) continue;
+                                if (rdr.IsDBNull(ord)) continue;
+                                var val = rdr.GetValue(ord);
+                                SetPropertyValue(prop, inst, val);
+                            }
+                            list.Add((T)inst);
+                        }
+                        return list;
+                    }
                 }
             }
         }
@@ -416,25 +434,28 @@ namespace AutoTest.Data
 
         public long Count(string tableName, string indexName, object[] keys)
         {
-            if (!CanonicalFields.TryGetValue(tableName, out var fields) || fields.Length == 0)
+            lock (_sync)
             {
-                return 0;
-            }
-
-            var usedFields = fields.Take(keys?.Length ?? 0).ToArray();
-            var whereParts = new List<string>();
-            using (var cmd = _conn.CreateCommand())
-            {
-                for (int i = 0; i < usedFields.Length; i++)
+                if (!CanonicalFields.TryGetValue(tableName, out var fields) || fields.Length == 0)
                 {
-                    var fname = usedFields[i];
-                    whereParts.Add($"[{fname}] = @p{i}");
-                    var par = cmd.CreateParameter(); par.ParameterName = $"@p{i}"; par.Value = keys[i] ?? DBNull.Value; cmd.Parameters.Add(par);
+                    return 0;
                 }
 
-                var whereClause = whereParts.Count > 0 ? " WHERE " + string.Join(" AND ", whereParts) : string.Empty;
-                cmd.CommandText = $"SELECT COUNT(1) FROM [{tableName}]{whereClause};";
-                return Convert.ToInt64(cmd.ExecuteScalar());
+                var usedFields = fields.Take(keys?.Length ?? 0).ToArray();
+                var whereParts = new List<string>();
+                using (var cmd = _conn.CreateCommand())
+                {
+                    for (int i = 0; i < usedFields.Length; i++)
+                    {
+                        var fname = usedFields[i];
+                        whereParts.Add($"[{fname}] = @p{i}");
+                        var par = cmd.CreateParameter(); par.ParameterName = $"@p{i}"; par.Value = keys[i] ?? DBNull.Value; cmd.Parameters.Add(par);
+                    }
+
+                    var whereClause = whereParts.Count > 0 ? " WHERE " + string.Join(" AND ", whereParts) : string.Empty;
+                    cmd.CommandText = $"SELECT COUNT(1) FROM [{tableName}]{whereClause};";
+                    return Convert.ToInt64(cmd.ExecuteScalar());
+                }
             }
         }
 
@@ -453,118 +474,130 @@ namespace AutoTest.Data
 
         public IEnumerable<T> List<T>(string tableName, int pageIndex, int pageSize) where T : class, new()
         {
-            var type = ResolveEntityType(tableName) ?? typeof(T);
-            var props = type.GetProperties(BindingFlags.Public | BindingFlags.Instance).Where(p => p.CanWrite).ToArray();
-            using (var cmd = _conn.CreateCommand())
+            lock (_sync)
             {
-                var cols = string.Join(",", props.Select(prop => $"[{prop.Name}]"));
-                cmd.CommandText = $"SELECT {cols} FROM [{tableName}] ORDER BY Id LIMIT @limit OFFSET @offset;";
-                var p = cmd.CreateParameter(); p.ParameterName = "@limit"; p.Value = pageSize; cmd.Parameters.Add(p);
-                var p2 = cmd.CreateParameter(); p2.ParameterName = "@offset"; p2.Value = (pageIndex - 1) * pageSize; cmd.Parameters.Add(p2);
-                using (var rdr = cmd.ExecuteReader())
+                var type = ResolveEntityType(tableName) ?? typeof(T);
+                var props = type.GetProperties(BindingFlags.Public | BindingFlags.Instance).Where(p => p.CanWrite).ToArray();
+                using (var cmd = _conn.CreateCommand())
                 {
-                    var list = new List<T>();
-                    while (rdr.Read())
+                    var cols = string.Join(",", props.Select(prop => $"[{prop.Name}]"));
+                    cmd.CommandText = $"SELECT {cols} FROM [{tableName}] ORDER BY Id LIMIT @limit OFFSET @offset;";
+                    var p = cmd.CreateParameter(); p.ParameterName = "@limit"; p.Value = pageSize; cmd.Parameters.Add(p);
+                    var p2 = cmd.CreateParameter(); p2.ParameterName = "@offset"; p2.Value = (pageIndex - 1) * pageSize; cmd.Parameters.Add(p2);
+                    using (var rdr = cmd.ExecuteReader())
                     {
-                        var inst = Activator.CreateInstance(type);
-                        foreach (var prop in props)
+                        var list = new List<T>();
+                        while (rdr.Read())
                         {
-                            int ord = -1;
-                            try { ord = rdr.GetOrdinal(prop.Name); } catch { ord = -1; }
-                            if (ord < 0) continue;
-                            if (rdr.IsDBNull(ord)) continue;
-                            var val = rdr.GetValue(ord);
-                            SetPropertyValue(prop, inst, val);
+                            var inst = Activator.CreateInstance(type);
+                            foreach (var prop in props)
+                            {
+                                int ord = -1;
+                                try { ord = rdr.GetOrdinal(prop.Name); } catch { ord = -1; }
+                                if (ord < 0) continue;
+                                if (rdr.IsDBNull(ord)) continue;
+                                var val = rdr.GetValue(ord);
+                                SetPropertyValue(prop, inst, val);
+                            }
+                            list.Add((T)inst);
                         }
-                        list.Add((T)inst);
+                        return list;
                     }
-                    return list;
                 }
             }
         }
 
         public void Insert<T>(string tableName, T entity) where T : class, new()
         {
-            var type = ResolveEntityType(tableName) ?? entity.GetType();
-            var allProps = type.GetProperties(BindingFlags.Public | BindingFlags.Instance).Where(prop => prop.CanWrite).ToArray();
-            // include Id column only when entity has an explicit Id value (>0) to preserve IDs during migration
-            var idProp = type.GetProperty("Id", BindingFlags.Public | BindingFlags.Instance | BindingFlags.IgnoreCase);
-            object idVal = null;
-            if (idProp != null)
+            lock (_sync)
             {
-                idVal = idProp.GetValue(entity);
-            }
-
-            var props = allProps.Where(prop => prop.CanWrite && !(string.Equals(prop.Name, "Id", StringComparison.OrdinalIgnoreCase) && (idVal == null || Convert.ToInt64(idVal) == 0))).ToArray();
-            using (var cmd = _conn.CreateCommand())
-            {
-                var colNames = string.Join(",", props.Select(prop => $"[{prop.Name}]"));
-                var paramNames = string.Join(",", props.Select((prop, i) => $"@p{i}"));
-                cmd.CommandText = $"INSERT INTO [{tableName}] ({colNames}) VALUES ({paramNames});";
-                for (int i = 0; i < props.Length; i++)
+                var type = ResolveEntityType(tableName) ?? entity.GetType();
+                var allProps = type.GetProperties(BindingFlags.Public | BindingFlags.Instance).Where(prop => prop.CanWrite).ToArray();
+                // include Id column only when entity has an explicit Id value (>0) to preserve IDs during migration
+                var idProp = type.GetProperty("Id", BindingFlags.Public | BindingFlags.Instance | BindingFlags.IgnoreCase);
+                object idVal = null;
+                if (idProp != null)
                 {
-                    var par = cmd.CreateParameter(); par.ParameterName = $"@p{i}"; par.Value = GetDbValue(props[i].GetValue(entity)); cmd.Parameters.Add(par);
+                    idVal = idProp.GetValue(entity);
                 }
-                cmd.ExecuteNonQuery();
-            }
 
-            if (idProp != null && (idVal == null || Convert.ToInt64(idVal) == 0))
-            {
-                using (var idCmd = _conn.CreateCommand())
+                var props = allProps.Where(prop => prop.CanWrite && !(string.Equals(prop.Name, "Id", StringComparison.OrdinalIgnoreCase) && (idVal == null || Convert.ToInt64(idVal) == 0))).ToArray();
+                using (var cmd = _conn.CreateCommand())
                 {
-                    idCmd.CommandText = "SELECT last_insert_rowid();";
-                    var newId = Convert.ToInt32(idCmd.ExecuteScalar());
-                    idProp.SetValue(entity, Convert.ChangeType(newId, idProp.PropertyType));
+                    var colNames = string.Join(",", props.Select(prop => $"[{prop.Name}]"));
+                    var paramNames = string.Join(",", props.Select((prop, i) => $"@p{i}"));
+                    cmd.CommandText = $"INSERT INTO [{tableName}] ({colNames}) VALUES ({paramNames});";
+                    for (int i = 0; i < props.Length; i++)
+                    {
+                        var par = cmd.CreateParameter(); par.ParameterName = $"@p{i}"; par.Value = GetDbValue(props[i].GetValue(entity)); cmd.Parameters.Add(par);
+                    }
+                    cmd.ExecuteNonQuery();
+                }
+
+                if (idProp != null && (idVal == null || Convert.ToInt64(idVal) == 0))
+                {
+                    using (var idCmd = _conn.CreateCommand())
+                    {
+                        idCmd.CommandText = "SELECT last_insert_rowid();";
+                        var newId = Convert.ToInt32(idCmd.ExecuteScalar());
+                        idProp.SetValue(entity, Convert.ChangeType(newId, idProp.PropertyType));
+                    }
                 }
             }
         }
 
         public void Update<T>(string tableName, T entity) where T : class, new()
         {
-            var type = ResolveEntityType(tableName) ?? entity.GetType();
-            var idProp = type.GetProperty("Id", BindingFlags.Public | BindingFlags.Instance | BindingFlags.IgnoreCase);
-            if (idProp == null) throw new InvalidOperationException("Update requires entity with Id property.");
-            var idVal = idProp.GetValue(entity);
-            if (idVal == null) throw new InvalidOperationException("Entity Id is null.");
-
-            var props = type.GetProperties(BindingFlags.Public | BindingFlags.Instance).Where(p => p.CanWrite && !string.Equals(p.Name, "Id", StringComparison.OrdinalIgnoreCase)).ToArray();
-            using (var cmd = _conn.CreateCommand())
+            lock (_sync)
             {
-                var setParts = string.Join(",", props.Select((p, i) => $"[{p.Name}] = @p{i}"));
-                cmd.CommandText = $"UPDATE [{tableName}] SET {setParts} WHERE Id=@id;";
-                for (int i = 0; i < props.Length; i++)
+                var type = ResolveEntityType(tableName) ?? entity.GetType();
+                var idProp = type.GetProperty("Id", BindingFlags.Public | BindingFlags.Instance | BindingFlags.IgnoreCase);
+                if (idProp == null) throw new InvalidOperationException("Update requires entity with Id property.");
+                var idVal = idProp.GetValue(entity);
+                if (idVal == null) throw new InvalidOperationException("Entity Id is null.");
+
+                var props = type.GetProperties(BindingFlags.Public | BindingFlags.Instance).Where(p => p.CanWrite && !string.Equals(p.Name, "Id", StringComparison.OrdinalIgnoreCase)).ToArray();
+                using (var cmd = _conn.CreateCommand())
                 {
-                    var par = cmd.CreateParameter(); par.ParameterName = $"@p{i}"; par.Value = GetDbValue(props[i].GetValue(entity)); cmd.Parameters.Add(par);
+                    var setParts = string.Join(",", props.Select((p, i) => $"[{p.Name}] = @p{i}"));
+                    cmd.CommandText = $"UPDATE [{tableName}] SET {setParts} WHERE Id=@id;";
+                    for (int i = 0; i < props.Length; i++)
+                    {
+                        var par = cmd.CreateParameter(); par.ParameterName = $"@p{i}"; par.Value = GetDbValue(props[i].GetValue(entity)); cmd.Parameters.Add(par);
+                    }
+                    var pid = cmd.CreateParameter(); pid.ParameterName = "@id"; pid.Value = Convert.ToInt64(idVal); cmd.Parameters.Add(pid);
+                    cmd.ExecuteNonQuery();
                 }
-                var pid = cmd.CreateParameter(); pid.ParameterName = "@id"; pid.Value = Convert.ToInt64(idVal); cmd.Parameters.Add(pid);
-                cmd.ExecuteNonQuery();
             }
         }
 
         public void Upsert<T>(string tableName, T entity) where T : class, new()
         {
-            var t = entity.GetType();
-            var pi = t.GetProperty("Id", BindingFlags.Public | BindingFlags.Instance | BindingFlags.IgnoreCase);
-            if (pi == null)
+            lock (_sync)
             {
-                Insert(tableName, entity);
-                return;
-            }
+                var t = entity.GetType();
+                var pi = t.GetProperty("Id", BindingFlags.Public | BindingFlags.Instance | BindingFlags.IgnoreCase);
+                if (pi == null)
+                {
+                    Insert(tableName, entity);
+                    return;
+                }
 
-            var idVal = pi.GetValue(entity);
-            if (idVal == null || Convert.ToInt64(idVal) == 0)
-            {
-                Insert(tableName, entity);
-                return;
-            }
+                var idVal = pi.GetValue(entity);
+                if (idVal == null || Convert.ToInt64(idVal) == 0)
+                {
+                    Insert(tableName, entity);
+                    return;
+                }
 
-            using (var cmd = _conn.CreateCommand())
-            {
-                cmd.CommandText = $"SELECT COUNT(1) FROM [{tableName}] WHERE Id=@id;";
-                var pid = cmd.CreateParameter(); pid.ParameterName = "@id"; pid.Value = Convert.ToInt64(idVal); cmd.Parameters.Add(pid);
-                var o = cmd.ExecuteScalar();
-                var exists = Convert.ToInt64(o) > 0;
-                if (exists) Update(tableName, entity); else Insert(tableName, entity);
+                using (var cmd = _conn.CreateCommand())
+                {
+                    cmd.CommandText = $"SELECT COUNT(1) FROM [{tableName}] WHERE Id=@id;";
+                    var pid = cmd.CreateParameter(); pid.ParameterName = "@id"; pid.Value = Convert.ToInt64(idVal); cmd.Parameters.Add(pid);
+                    var o = cmd.ExecuteScalar();
+                    var exists = Convert.ToInt64(o) > 0;
+                    if (exists) Update(tableName, entity); else Insert(tableName, entity);
+                }
             }
         }
 

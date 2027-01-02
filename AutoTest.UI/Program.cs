@@ -36,25 +36,8 @@ namespace AutoTest.UI
         [STAThread]
         static void Main()
         {
-            // initialize data store switcher (default: BIGENTITY). Can be switched via App.config DataStore key.
-            try
-            {
-                AutoTest.Data.DataStoreSwitcher.Init();
-            }
-            catch { }
-
-            // 历史数据保留期清理：打开界面之前同步执行一次，SQLite 下此时可以安全 VACUUM 收缩数据库文件；
-            // 运行期间还会每隔几小时在后台再清理一次
-            try
-            {
-                AutoTest.Data.DataRetention.RunOnStartup();
-            }
-            catch { }
-
-            // 影子目录：读开关配置；启用时在后台按当前数据全量重建，不阻塞启动
-            AutoTest.Data.ShadowWorkspace.LoadConfig();
-            AutoTest.Data.ShadowWorkspace.RebuildInBackground();
-
+            // 单实例检查必须在打开数据库之前：否则重复启动的进程会打开同一个库并执行启动清理/VACUUM，
+            // 与已运行的进程并发写同一个 SQLite 文件
             Process[] pa = Process.GetProcesses();//获取当前进程数组。
             try
             {
@@ -96,6 +79,25 @@ namespace AutoTest.UI
                     }
                 }
             }
+
+            // initialize data store switcher (default: BIGENTITY). Can be switched via App.config DataStore key.
+            try
+            {
+                AutoTest.Data.DataStoreSwitcher.Init();
+            }
+            catch { }
+
+            // 历史数据保留期清理：打开界面之前同步执行一次，SQLite 下此时可以安全 VACUUM 收缩数据库文件；
+            // 运行期间还会每隔几小时在后台再清理一次
+            try
+            {
+                AutoTest.Data.DataRetention.RunOnStartup();
+            }
+            catch { }
+
+            // 影子目录：读开关配置；启用时在后台按当前数据全量重建，不阻塞启动
+            AutoTest.Data.ShadowWorkspace.LoadConfig();
+            AutoTest.Data.ShadowWorkspace.RebuildInBackground();
 
             //原来设置成 1000，配合大量阻塞等待会让线程池瞬间膨胀到几百上千个线程，
             //每个线程 1MB 栈空间，本身就是一笔可观的内存开销
