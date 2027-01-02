@@ -335,7 +335,7 @@ namespace AutoTest.Biz.RemoteControl
         /// <summary>
         /// 当前会话是否有可用显示输出（远程桌面断开、锁屏等情况下为false）
         /// </summary>
-        private static bool IsSessionDisplayActive()
+        public static bool IsSessionDisplayActive()
         {
             var now = Environment.TickCount;
             if (unchecked((uint)(now - _sessionCheckTick)) < 500)

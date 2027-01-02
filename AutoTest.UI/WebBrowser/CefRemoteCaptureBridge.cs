@@ -21,11 +21,12 @@ namespace AutoTest.UI.WebBrowser
             public readonly object SyncRoot = new object();
             public Bitmap Frame;
             public int LastCaptureTick;
-            public int LastInvalidateTick;
+            public int LastWakeTick;
             public int Capturing;
             public Rectangle ScreenRect;
             public int LastRectTick;
             public bool RectValid;
+            public bool BrowserShown = true;
             public Form TrackedForm;
         }
 
@@ -35,7 +36,11 @@ namespace AutoTest.UI.WebBrowser
         private const int CaptureRefreshIntervalMs = 33;
         private const int CaptureTimeoutMs = 800;
         private const int MaxFrameAgeMs = 500;
-        private const int InvalidateMinIntervalMs = 150;
+        //仅当超过该时长没有成功取到新帧时才尝试唤醒浏览器重绘，正常出帧期间不干预
+        private const int FrameStallMs = 500;
+        private const int WakeMinIntervalMs = 1000;
+        //无显示会话(远程桌面断开/锁屏)或窗口最小化时保持原有唤醒频率，保证CEF持续出帧；此时本地看不到，不会闪烁
+        private const int InactiveWakeIntervalMs = 150;
         private const int RectRefreshIntervalMs = 1000;
         private const int OverlayJpegQuality = 70;
 
@@ -278,8 +283,13 @@ namespace AutoTest.UI.WebBrowser
             }
 
             Rectangle current = Rectangle.Empty;
+            var shown = true;
             if (!TryInvoke(browser, () =>
             {
+                var form = browser.FindForm();
+                shown = browser.Visible
+                    && (form == null || (form.Visible && form.WindowState != FormWindowState.Minimized));
+
                 if (!browser.IsHandleCreated || browser.Width <= 0 || browser.Height <= 0 || !browser.Visible || !browser.IsBrowserInitialized)
                     return false;
 
@@ -296,6 +306,7 @@ namespace AutoTest.UI.WebBrowser
                 state.ScreenRect = current;
                 state.LastRectTick = now;
                 state.RectValid = true;
+                state.BrowserShown = shown;
             }
 
             rect = current;
@@ -322,16 +333,26 @@ namespace AutoTest.UI.WebBrowser
                     if (browser.IsDisposed)
                         return;
 
-                    var needInvalidate = false;
+                    var needWake = false;
+                    var displayActive = ScreenCaptureService.IsSessionDisplayActive();
                     lock (state.SyncRoot)
                     {
                         var currentTick = Environment.TickCount;
-                        var frameAge = state.Frame == null ? int.MaxValue : unchecked(currentTick - state.LastCaptureTick);
-                        var invalidateAge = unchecked(currentTick - state.LastInvalidateTick);
-                        needInvalidate = state.Frame == null || (frameAge >= CaptureRefreshIntervalMs && invalidateAge >= InvalidateMinIntervalMs);
+                        //正常出帧时频繁调用Invalidate/WasHidden会强制CEF整窗重绘，界面会不停闪烁；
+                        //只有长时间没有成功取到新帧、无显示会话(远程桌面断开/锁屏)或窗口最小化时才唤醒重绘
+                        var frameStalled = state.LastCaptureTick == 0
+                            || ElapsedAtLeast(currentTick, state.LastCaptureTick, FrameStallMs);
+                        if (frameStalled)
+                        {
+                            needWake = ElapsedAtLeast(currentTick, state.LastWakeTick, WakeMinIntervalMs);
+                        }
+                        else if (!displayActive || !state.BrowserShown)
+                        {
+                            needWake = ElapsedAtLeast(currentTick, state.LastWakeTick, InactiveWakeIntervalMs);
+                        }
                     }
 
-                    if (needInvalidate)
+                    if (needWake)
                     {
                         if (TryInvoke(browser, () =>
                         {
@@ -350,7 +371,7 @@ namespace AutoTest.UI.WebBrowser
                         {
                             lock (state.SyncRoot)
                             {
-                                state.LastInvalidateTick = Environment.TickCount;
+                                state.LastWakeTick = Environment.TickCount;
                             }
                         }
                     }
@@ -394,6 +415,11 @@ namespace AutoTest.UI.WebBrowser
                     Interlocked.Exchange(ref state.Capturing, 0);
                 }
             });
+        }
+
+        private static bool ElapsedAtLeast(int now, int since, int interval)
+        {
+            return unchecked((uint)(now - since)) >= (uint)interval;
         }
 
         private static void DisposeState(BrowserCaptureState state)
